@@ -275,6 +275,28 @@ def _atomic_write_0600(target: Path, data: str) -> None:
     tmp.replace(target)
 
 
+def _atomic_create_0600(target: Path, data: str) -> None:
+    """Create a callback file without replacing an existing callback.
+
+    OAuth callbacks are consumed asynchronously by the agent.  An exclusive
+    final link keeps a second completed flow from overwriting the first one,
+    while the temporary file keeps readers from observing partial JSON.
+    """
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        tmp.write_text(data, encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            logger.debug("could not chmod %s to 0600", tmp, exc_info=True)
+        os.link(tmp, target)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("could not remove temporary callback %s", tmp, exc_info=True)
+
+
 def _success_page(skill: str, return_url: Optional[str] = None) -> str:
     """The HTML the user sees after authorising. Friendly, clear about
     what just happened, with a button back into ODS Talk if we know
@@ -471,27 +493,6 @@ async def oauth_callback(
     skill_id = skill_id_raw if _SKILL_ID_PATTERN.fullmatch(skill_id_raw) else "service"
     bound_return_url = str(nonce_payload.get("return_url") or "").strip() or None
 
-    # Consume the nonce BEFORE writing the callback file. If two callbacks
-    # race with the same state, only one unlink succeeds; the second one
-    # sees the file missing and bails at the nonce_path.exists() check on
-    # the next request. On this request, a failed unlink means the file
-    # vanished between our exists()/read and unlink() — treat that as
-    # someone else winning the race and refuse.
-    try:
-        nonce_path.unlink()
-    except FileNotFoundError:
-        logger.warning("oauth callback lost nonce race for state (len=%d)", len(state))
-        return HTMLResponse(
-            _error_page("Another authorisation for the same link is already in flight. Head back to the chat and try again."),
-            status_code=409,
-        )
-    except OSError as exc:
-        logger.exception("failed to consume oauth nonce %s: %s", nonce_path, exc)
-        return HTMLResponse(
-            _error_page("ODS caught the redirect but couldn't consume the pending state. The operator may need to check filesystem permissions on data/persona/oauth-nonces/."),
-            status_code=500,
-        )
-
     payload = {
         "code": code,
         "state": skill_id,
@@ -502,11 +503,37 @@ async def oauth_callback(
     }
     target = _callback_dir() / "oauth_callback.json"
     try:
-        _atomic_write_0600(target, json.dumps(payload, indent=2))
+        _atomic_create_0600(target, json.dumps(payload, indent=2))
+    except FileExistsError:
+        logger.warning("oauth callback already pending; refusing replacement")
+        return HTMLResponse(
+            _error_page("Another authorisation is already waiting to be completed. Finish it before starting another."),
+            status_code=409,
+        )
     except OSError as exc:
         logger.exception("oauth callback failed to write %s: %s", target, exc)
         return HTMLResponse(
             _error_page("ODS caught the redirect but couldn't hand the code back to your assistant. The operator might need to check filesystem permissions on data/persona/."),
+            status_code=500,
+        )
+
+    # Consume the nonce only after the callback was durably installed.  If a
+    # callback is already pending, the nonce remains retryable rather than
+    # being lost while its code is still waiting for the agent.
+    try:
+        nonce_path.unlink()
+    except FileNotFoundError:
+        logger.warning("oauth callback lost nonce race for state (len=%d)", len(state))
+        target.unlink(missing_ok=True)
+        return HTMLResponse(
+            _error_page("Another authorisation for the same link is already in flight. Head back to the chat and try again."),
+            status_code=409,
+        )
+    except OSError as exc:
+        logger.exception("failed to consume oauth nonce %s: %s", nonce_path, exc)
+        target.unlink(missing_ok=True)
+        return HTMLResponse(
+            _error_page("ODS caught the redirect but couldn't consume the pending state. The operator may need to check filesystem permissions on data/persona/oauth-nonces."),
             status_code=500,
         )
 

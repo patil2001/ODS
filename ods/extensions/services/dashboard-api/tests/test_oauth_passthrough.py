@@ -339,6 +339,22 @@ def test_callback_rejects_replayed_nonce(oauth_client):
     assert callback_file.read_text() == original, "replay must not overwrite the legitimate callback"
 
 
+def test_callback_does_not_overwrite_another_pending_flow(oauth_client):
+    """A second legitimate OAuth flow must not replace the first code."""
+    first_state = _init_flow(oauth_client, skill_id="google-workspace")
+    second_state = _init_flow(oauth_client, skill_id="spotify")
+
+    first = oauth_client.get("/api/oauth/callback", params={"code": "first", "state": first_state})
+    assert first.status_code == 200
+    callback_file = oauth_client.tmp / "oauth_callback.json"
+    original = json.loads(callback_file.read_text())
+
+    second = oauth_client.get("/api/oauth/callback", params={"code": "second", "state": second_state})
+    assert second.status_code == 409
+    assert json.loads(callback_file.read_text()) == original
+    assert (oauth_client.tmp / "oauth-nonces" / f"{second_state}.json").exists()
+
+
 def test_callback_rejects_unreadable_nonce(oauth_client):
     """If the nonce file is corrupt, refuse the callback and clean up
     rather than falling through to accepting an unvalidated state."""
@@ -416,13 +432,12 @@ def test_concurrent_flows_have_independent_nonces(oauth_client):
     assert b_payload["state"] == "spotify"
     assert b_payload["code"] == "code-b"
 
-    # A's callback lands next — legitimate overwrite of the fixed
-    # callback file (agent consumes each in turn). A's nonce is still
-    # valid because B consumed only B's nonce.
-    oauth_client.get("/api/oauth/callback", params={"code": "code-a", "state": state_a})
-    a_payload = json.loads((oauth_client.tmp / "oauth_callback.json").read_text())
-    assert a_payload["state"] == "google-workspace"
-    assert a_payload["code"] == "code-a"
+    # A's callback lands next, but must not overwrite B while its code is
+    # still pending for the agent. A remains retryable after B is consumed.
+    response_a = oauth_client.get("/api/oauth/callback", params={"code": "code-a", "state": state_a})
+    assert response_a.status_code == 409
+    assert json.loads((oauth_client.tmp / "oauth_callback.json").read_text()) == b_payload
+    assert (oauth_client.tmp / "oauth-nonces" / f"{state_a}.json").exists()
 
 
 def test_callback_atomic_write(oauth_client):
