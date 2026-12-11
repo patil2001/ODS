@@ -54,9 +54,9 @@ if "$LP" --json >"$JSON_OUT" 2>/dev/null || true; then
     :
 fi
 if command -v python3 >/dev/null 2>&1; then
-    if python3 - <<PY
+    if python3 - "$JSON_OUT" <<'PY'
 import json, sys
-path = "$JSON_OUT"
+path = sys.argv[1]
 with open(path, encoding="utf-8") as f:
     r = json.load(f)
 assert r.get("kind") == "linux-install-preflight"
@@ -80,7 +80,10 @@ else
     fail "python3 not available — skipped JSON contract (unexpected on CI)"
 fi
 
-# Podman compatibility shims are intentionally not accepted as Docker Engine.
+# Podman is a supported ODS runtime (installers/phases/05-docker.sh detects
+# and configures it — see podman-registries.sh and _runtime_is_podman()).
+# Preflight must probe it the same way it probes Docker Engine, not fail it
+# out as unsupported.
 if command -v python3 >/dev/null 2>&1; then
     PODMAN_TMP="$(mktemp -d)"
     cat >"$PODMAN_TMP/docker" <<'EOF'
@@ -88,6 +91,23 @@ if command -v python3 >/dev/null 2>&1; then
 case "${1:-}" in
   --version)
     echo "podman version 5.0.0"
+    ;;
+  info)
+    # Non-rootless SecurityOptions so ROOTLESS_SUBID stays out of this fixture.
+    if [[ "${2:-}" == "--format" ]]; then
+        echo "[]"
+    else
+        echo "host: {security: {rootless: false}}"
+    fi
+    exit 0
+    ;;
+  compose)
+    if [[ "${2:-}" == "version" ]]; then
+        echo "Docker Compose version v2.29.1 (podman)"
+        exit 0
+    fi
+    echo "podman shim compose: unhandled args: $*" >&2
+    exit 125
     ;;
   *)
     echo "podman shim called: $*" >&2
@@ -100,24 +120,24 @@ EOF
     if PATH="$PODMAN_TMP:$PATH" "$LP" --json >"$PODMAN_JSON" 2>/dev/null || true; then
         :
     fi
-    if python3 - <<PY
-import json
-path = "$PODMAN_JSON"
+    if python3 - "$PODMAN_JSON" <<'PY'
+import json, sys
+path = sys.argv[1]
 with open(path, encoding="utf-8") as f:
     report = json.load(f)
 checks = {c["id"]: c for c in report["checks"]}
 assert checks["DOCKER_INSTALLED"]["status"] == "pass"
-assert checks["DOCKER_ENGINE"]["status"] == "fail"
-assert checks["DOCKER_DAEMON"]["status"] == "fail"
-assert checks["COMPOSE_CLI"]["status"] == "fail"
+assert checks["DOCKER_ENGINE"]["status"] == "pass"
+assert checks["DOCKER_DAEMON"]["status"] == "pass"
+assert checks["COMPOSE_CLI"]["status"] == "pass"
 assert "Podman" in checks["DOCKER_ENGINE"]["message"]
-assert report["summary"]["exit_ok"] is False
+assert checks["ROOTLESS_SUBID"]["status"] == "pass"
 print("ok")
 PY
     then
-        pass "Podman docker shim fails loud as unsupported runtime"
+        pass "Podman docker shim probes as a supported runtime, not a fail-loud one"
     else
-        fail "Podman docker shim did not produce the expected fail-loud checks"
+        fail "Podman docker shim did not produce the expected supported-runtime checks"
     fi
     rm -rf "$PODMAN_TMP"
 else
@@ -135,6 +155,96 @@ if bash -n "$ROOT_PREFLIGHT" 2>/dev/null; then
     pass "ods-preflight.sh still passes bash -n"
 else
     fail "ods-preflight.sh bash -n failed after edit"
+fi
+
+# --- Rootless Docker subordinate ID range validation (ROOTLESS_SUBID) ---
+# Fixture-driven: ODS_ASSUME_ROOTLESS forces the rootless path and
+# ODS_SUBUID_FILE/ODS_SUBGID_FILE point at temp files, so no rootless
+# daemon is needed to exercise the check.
+if command -v python3 >/dev/null 2>&1; then
+    SUBID_TMP="$(mktemp -d)"
+    CURRENT_USER="$(id -un)"
+    CURRENT_UID="$(id -u)"
+
+    rootless_subid_status() {
+        # $1=subuid fixture, $2=subgid fixture → echoes the check status
+        local report="$SUBID_TMP/report.json"
+        if ODS_ASSUME_ROOTLESS=1 ODS_SUBUID_FILE="$1" ODS_SUBGID_FILE="$2" \
+            "$LP" --json >"$report" 2>/dev/null || true; then
+            :
+        fi
+        python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    report = json.load(f)
+print(next(c["status"] for c in report["checks"] if c["id"] == "ROOTLESS_SUBID"))
+' "$report"
+    }
+
+    printf '%s:100000:65536\n' "$CURRENT_USER" >"$SUBID_TMP/subuid-ok"
+    printf '%s:100000:65536\n' "$CURRENT_USER" >"$SUBID_TMP/subgid-ok"
+    if [[ "$(rootless_subid_status "$SUBID_TMP/subuid-ok" "$SUBID_TMP/subgid-ok")" == "pass" ]]; then
+        pass "ROOTLESS_SUBID passes with a full 65536 range for the current user"
+    else
+        fail "ROOTLESS_SUBID should pass with a full 65536 range"
+    fi
+
+    rootless_subid_remediation() {
+        # Reads the remediation of the LAST rootless_subid_status run.
+        python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    report = json.load(f)
+print(next(c["remediation"] for c in report["checks"] if c["id"] == "ROOTLESS_SUBID"))
+' "$SUBID_TMP/report.json"
+    }
+
+    printf 'someone-else:100000:65536\n' >"$SUBID_TMP/subuid-missing"
+    printf 'someone-else:100000:65536\n' >"$SUBID_TMP/subgid-missing"
+    if [[ "$(rootless_subid_status "$SUBID_TMP/subuid-missing" "$SUBID_TMP/subgid-missing")" == "fail" ]]; then
+        pass "ROOTLESS_SUBID fails when the user has no subordinate ID entry"
+    else
+        fail "ROOTLESS_SUBID should fail when the user has no entry"
+    fi
+    if [[ "$(rootless_subid_remediation)" == *"100000-165535"* ]]; then
+        pass "missing-entry remediation suggests the standard 100000-165535 range"
+    else
+        fail "missing-entry remediation should carry the exact usermod command"
+    fi
+
+    printf '%s:100000:1000\n' "$CURRENT_USER" >"$SUBID_TMP/subuid-small"
+    if [[ "$(rootless_subid_status "$SUBID_TMP/subuid-small" "$SUBID_TMP/subgid-ok")" == "warn" ]]; then
+        pass "ROOTLESS_SUBID warns when the allocated range is below 65536"
+    else
+        fail "ROOTLESS_SUBID should warn on a small range"
+    fi
+    # The fixture already occupies 100000:1000, so the warning must NOT
+    # suggest the fixed 100000-165535 range (it would overlap); it should
+    # ask for a non-overlapping extension to at least 65536 IDs instead.
+    SMALL_FIX="$(rootless_subid_remediation)"
+    if [[ "$SMALL_FIX" != *"100000-165535"* && "$SMALL_FIX" == *"65536"* ]]; then
+        pass "small-range remediation asks for a non-overlapping extension"
+    else
+        fail "small-range remediation must not reuse the fixed 100000-165535 range"
+    fi
+
+    printf '%s:100000:30000\n%s:200000:40000\n' "$CURRENT_USER" "$CURRENT_USER" >"$SUBID_TMP/subuid-split"
+    if [[ "$(rootless_subid_status "$SUBID_TMP/subuid-split" "$SUBID_TMP/subgid-ok")" == "pass" ]]; then
+        pass "ROOTLESS_SUBID sums multiple ranges allocated to the same user"
+    else
+        fail "ROOTLESS_SUBID should sum split ranges"
+    fi
+
+    printf '%s:100000:65536\n' "$CURRENT_UID" >"$SUBID_TMP/subuid-numeric"
+    if [[ "$(rootless_subid_status "$SUBID_TMP/subuid-numeric" "$SUBID_TMP/subgid-ok")" == "pass" ]]; then
+        pass "ROOTLESS_SUBID accepts entries keyed by numeric UID"
+    else
+        fail "ROOTLESS_SUBID should accept numeric-UID-keyed entries"
+    fi
+
+    rm -rf "$SUBID_TMP"
+else
+    fail "python3 not available - skipped ROOTLESS_SUBID fixtures (unexpected on CI)"
 fi
 
 echo ""

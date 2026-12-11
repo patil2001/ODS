@@ -30,6 +30,7 @@ log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 
 # Source shared rsync utilities
 . "$ODS_DIR/lib/rsync.sh"
+. "$ODS_DIR/lib/backup-paths.sh"
 
 # Convert bytes to a human-friendly string (best-effort)
 fmt_bytes() {
@@ -58,15 +59,7 @@ estimate_backup_bytes() {
 
     # user data volumes
     if [[ "$backup_type" == "full" || "$backup_type" == "user-data" ]]; then
-        local -a user_data_paths=(
-            "data/open-webui"
-            "data/n8n"
-            "data/qdrant"
-            "data/openclaw"
-            "data/litellm"
-            "data/livekit"
-            "data/ollama"
-        )
+        local -a user_data_paths=("${ODS_USER_DATA_PATHS[@]}")
 
         for p in "${user_data_paths[@]}"; do
             if [[ -d "$ODS_DIR/$p" ]]; then
@@ -147,10 +140,18 @@ collect_backups() {
     COLLECTED_BACKUPS=()
     local entry base
     while IFS= read -r -d '' entry; do
-        base=$(basename "$entry")
-        [[ "$base" =~ ^([A-Za-z0-9_]+-)?[0-9]{8}-[0-9]{6}(\.tar\.gz)?$ ]] || continue
-        COLLECTED_BACKUPS+=("$entry")
-    done < <(find "$BACKUP_ROOT" -maxdepth 1 \( -type d -o -name "*.tar.gz" \) -print0 2>/dev/null | sort -z -r)
+        COLLECTED_BACKUPS+=("${entry#*$'\t'}")
+    done < <(
+        while IFS= read -r -d '' entry; do
+            base=$(basename "$entry")
+            # Keep the existing ID shapes, including multi-segment labels.
+            [[ "$base" =~ ^([A-Za-z0-9_][A-Za-z0-9_-]*-)?([0-9]{8}-[0-9]{6})(\.tar\.gz)?$ ]] || continue
+            # Sort by the embedded creation timestamp before the optional
+            # label. NUL records preserve whitespace in the backup root.
+            printf '%s\t%s\0' "${BASH_REMATCH[2]}" "$entry"
+        done < <(find "$BACKUP_ROOT" -maxdepth 1 \( -type d -o -name "*.tar.gz" \) -print0 2>/dev/null) \
+            | LC_ALL=C sort -z -r
+    )
 }
 
 # Show usage
@@ -168,7 +169,7 @@ Commands:
 OPTIONS:
     -h, --help              Show this help message
     -o, --output DIR        Custom backup directory (default: .backups/)
-    -t, --type TYPE         Backup type: full, user-data, config (default: full)
+    -t, --type TYPE         Backup type: full, user-data, config (default: user-data)
     -c, --compress          Compress backup to .tar.gz
     -l, --list              List existing backups
     -d, --delete ID         Delete specific backup by ID
@@ -262,7 +263,7 @@ delete_backup() {
         return 1
     fi
 
-    read -rp "Are you sure you want to delete backup $(basename "$target")? [y/N] " confirm
+    read -rp "Are you sure you want to delete backup $(basename "$target")? [y/N] " confirm || confirm=""
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         rm -rf "$target"
         log_success "Deleted backup: $(basename "$target")"
@@ -288,6 +289,12 @@ create_manifest() {
     [[ "$backup_type" == "full" || "$backup_type" == "config" ]] && has_config="true"
     [[ "$backup_type" == "full" ]] && has_cache="true"
 
+    local user_data_paths_json
+    user_data_paths_json=$(
+        printf '%s\n' "${ODS_USER_DATA_PATHS[@]}" \
+            | jq -R -s 'split("\n") | map(select(length > 0))'
+    )
+
     jq -n \
         --arg mv "1.0" \
         --arg bd "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
@@ -299,6 +306,7 @@ create_manifest() {
         --argjson ud "$has_user_data" \
         --argjson cfg "$has_config" \
         --argjson ca "$has_cache" \
+        --argjson udp "$user_data_paths_json" \
         '{
           manifest_version: $mv,
           backup_date: $bd,
@@ -308,15 +316,16 @@ create_manifest() {
           hostname: $hn,
           description: $desc,
           contents: { user_data: $ud, config: $cfg, cache: $ca },
-          paths: {
-            data_open_webui: "data/open-webui",
-            data_n8n: "data/n8n",
-            data_qdrant: "data/qdrant",
-            data_openclaw: "data/openclaw",
-            env: ".env",
-            compose: "docker-compose.yml",
-            config: "config"
-          }
+          paths: (
+            {
+              env: ".env",
+              compose: "docker-compose.yml",
+              config: "config"
+            }
+            + ($udp
+              | map({key: (gsub("[^A-Za-z0-9_]"; "_")), value: .})
+              | from_entries)
+          )
         }' > "$backup_dir/manifest.json"
     log_info "Created backup manifest"
 }
@@ -326,15 +335,7 @@ backup_user_data() {
     local backup_dir="$1"
     log_info "Backing up user data volumes..."
 
-    local user_data_paths=(
-        "data/open-webui"
-        "data/n8n"
-        "data/qdrant"
-        "data/openclaw"
-        "data/litellm"
-        "data/livekit"
-        "data/ollama"
-    )
+    local user_data_paths=("${ODS_USER_DATA_PATHS[@]}")
 
     for path in "${user_data_paths[@]}"; do
         local full_path="$ODS_DIR/$path"
@@ -462,6 +463,10 @@ compress_backup() {
     parent_dir=$(dirname "$backup_dir")
 
     tar czf "$parent_dir/$backup_name.tar.gz" -C "$parent_dir" "$backup_name"
+    # The archive bundles the raw .env (DASHBOARD_API_KEY, session secret, service
+    # passwords). Restrict it to the owner rather than leaving it world-readable
+    # at the umask default, matching the 0600 the .env itself carries.
+    chmod 600 "$parent_dir/$backup_name.tar.gz"
     local compressed_size
     compressed_size=$(du -sh "$parent_dir/$backup_name.tar.gz" | cut -f1)
 
@@ -692,7 +697,7 @@ main() {
     if [[ "$has_compose" == "false" && ! -d "$ODS_DIR/data" ]]; then
         log_warn "This doesn't appear to be a ODS directory"
         log_warn "Expected: docker-compose.yml or data/ directory"
-        read -rp "Continue anyway? [y/N] " confirm
+        read -rp "Continue anyway? [y/N] " confirm || confirm=""
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             exit 1
         fi

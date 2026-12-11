@@ -27,6 +27,7 @@ log_step() { echo -e "${CYAN}[STEP]${NC} $*"; }
 
 # Source shared rsync utilities
 . "$ODS_DIR/lib/rsync.sh"
+. "$ODS_DIR/lib/backup-paths.sh"
 
 # Convert bytes to a human-friendly string (best-effort)
 fmt_bytes() {
@@ -187,7 +188,7 @@ select_backup() {
     fi
 
     echo "Select a backup to restore (enter number):" >&2
-    read -r selection
+    read -r selection || selection=""
 
     local backups=()
     while IFS= read -r -d '' backup; do
@@ -196,7 +197,8 @@ select_backup() {
 
     local index=$((selection - 1))
     if [[ $index -lt 0 || $index -ge ${#backups[@]} ]]; then
-        log_error "Invalid selection: $selection"
+        # stdout is the captured backup ID; the error must reach the user.
+        log_error "Invalid selection: $selection" >&2
         return 1
     fi
 
@@ -311,15 +313,7 @@ validate_backup() {
 
     # Warn if backup looks partial / missing common paths.
     # (Informational only; older/minimal backups are still valid.)
-    local -a expected_data=(
-        "data/open-webui"
-        "data/n8n"
-        "data/qdrant"
-        "data/openclaw"
-        "data/litellm"
-        "data/livekit"
-        "data/ollama"
-    )
+    local -a expected_data=("${ODS_USER_DATA_PATHS[@]}")
 
     local missing_any=false
     for p in "${expected_data[@]}"; do
@@ -350,7 +344,7 @@ dry_run_preview() {
     if [[ "$restore_data" == "true" ]]; then
         echo "User Data to Restore:"
         echo "───────────────────────────────────────────────────────────────────"
-        local data_dirs=("data/open-webui" "data/n8n" "data/qdrant" "data/openclaw" "data/litellm" "data/livekit" "data/ollama")
+        local data_dirs=("${ODS_USER_DATA_PATHS[@]}")
         for dir in "${data_dirs[@]}"; do
             if [[ -d "$backup_dir/$dir" ]]; then
                 local size
@@ -401,7 +395,7 @@ restore_user_data() {
     local backup_dir="$1"
     log_step "Restoring user data..."
 
-    local data_dirs=("data/open-webui" "data/n8n" "data/qdrant" "data/openclaw" "data/litellm" "data/livekit" "data/ollama")
+    local data_dirs=("${ODS_USER_DATA_PATHS[@]}")
 
     local restored_any=false
     for dir in "${data_dirs[@]}"; do
@@ -419,6 +413,19 @@ restore_user_data() {
 
     if [[ "$restored_any" == "false" ]]; then
         log_warn "No user data directories were found in this backup."
+    fi
+}
+
+validate_restore_config_source() {
+    local backup_dir="$1"
+
+    # A present-but-empty config/ means the backup was truncated. This check
+    # runs before the restore plan mutates user data or stops containers.
+    if [[ -d "$backup_dir/config" && -z "$(ls -A "$backup_dir/config")" ]]; then
+        log_error "Backup's config directory is empty: $backup_dir/config"
+        log_error "This backup is incomplete — refusing to replace the live config at $ODS_DIR/config"
+        log_error "Restore from a complete backup, or re-run with --data-only to skip configuration."
+        return 1
     fi
 }
 
@@ -513,6 +520,11 @@ do_restore() {
         return 1
     fi
 
+    if [[ "$restore_config" == "true" ]] \
+        && ! validate_restore_config_source "$backup_dir"; then
+        return 1
+    fi
+
     # Dry run mode
     if [[ "$dry_run" == "true" ]]; then
         dry_run_preview "$backup_dir" "$restore_data" "$restore_config"
@@ -525,7 +537,7 @@ do_restore() {
         log_warn "This will copy backup data into: $ODS_DIR"
         log_warn "Existing files may be overwritten."
         echo ""
-        read -rp "Type the backup ID ('$backup_id') to continue, or press Enter to cancel: " confirm
+        read -rp "Type the backup ID ('$backup_id') to continue, or press Enter to cancel: " confirm || confirm=""
         if [[ "$confirm" != "$backup_id" ]]; then
             log_info "Restore cancelled"
             return 0
@@ -639,7 +651,7 @@ main() {
     if [[ "$has_compose" == "false" && ! -d "$ODS_DIR/data" ]]; then
         log_warn "This doesn't appear to be a ODS directory"
         log_warn "Expected: docker-compose.yml or data/ directory"
-        read -rp "Continue anyway? [y/N] " confirm
+        read -rp "Continue anyway? [y/N] " confirm || confirm=""
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             exit 1
         fi

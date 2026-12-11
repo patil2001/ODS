@@ -125,6 +125,17 @@ class TestVerify:
         assert ok is False
         assert reason == "bad-signature"
 
+    def test_non_ascii_signature_is_rejected_not_raised(self):
+        """A cookie whose signature holds non-ASCII bytes must come back as
+        bad-signature. Cookie headers decode as latin-1, so a client can put
+        any byte here, and verify() promises a reason rather than raising."""
+        cookie = session_signer.issue(ttl_seconds=60)
+        random_id, expiry, _ = cookie.split(".")
+        tampered = f"{random_id}.{expiry}.\xe9\xff"
+        ok, reason = session_signer.verify(tampered)
+        assert ok is False
+        assert reason == "bad-signature"
+
     def test_extended_expiry_invalidates_signature(self):
         """An attacker who tries to extend a leaked cookie's lifetime by
         editing the expiry field breaks the signature."""
@@ -173,3 +184,15 @@ class TestVerify:
         ok, reason = session_signer.verify(cookie)
         assert ok is False
         assert reason == "malformed"
+def test_malformed_expiry_does_not_compute_hmac(monkeypatch):
+    def unexpected_sign(_payload):
+        raise AssertionError("Malformed timestamp reached HMAC")
+    monkeypatch.setattr(session_signer, "_sign", unexpected_sign)
+    for expiry in ("not-a-number", "9" * 5000):
+        assert session_signer.verify(f"id.{expiry}.signature") == (False, "malformed")
+
+
+def test_parseable_expiry_still_requires_a_signature():
+    future = int(time.time()) + 3600
+    assert session_signer.verify(f"id.{future}.forged") == (False, "bad-signature")
+    assert session_signer.verify("id.1.forged") == (False, "bad-signature")

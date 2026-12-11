@@ -1,8 +1,26 @@
 """Security-focused tests for the Settings environment editor."""
 
 import json
+from pathlib import Path
 
 import pytest
+
+
+def test_settings_parser_strips_one_pair_and_preserves_unmatched_quotes():
+    from settings import _parse_env_text
+
+    values, issues = _parse_env_text(
+        "PAIRED='value'\n"
+        "UNMATCHED=value'\n"
+        "REPEATED=''value''\n"
+    )
+
+    assert issues == []
+    assert values == {
+        "PAIRED": "value",
+        "UNMATCHED": "value'",
+        "REPEATED": "'value'",
+    }
 
 
 @pytest.fixture()
@@ -18,6 +36,7 @@ def settings_env_fixture(tmp_path, monkeypatch):
 
     env_path.write_text(
         "OPENAI_API_KEY=sk-live-secret\n"
+        "RAG_OPENAI_API_KEY=rag-live-secret\n"
         "LLM_BACKEND=local\n"
         "WEBUI_AUTH=true\n",
         encoding="utf-8",
@@ -28,6 +47,7 @@ def settings_env_fixture(tmp_path, monkeypatch):
         "# LLM Settings\n"
         "# ════════════════════════════════\n"
         "OPENAI_API_KEY=\n"
+        "RAG_OPENAI_API_KEY=\n"
         "LLM_BACKEND=local\n"
         "WEBUI_AUTH=true\n"
         "# LLAMA_ARG_N_CPU_MOE=25\n",
@@ -43,6 +63,12 @@ def settings_env_fixture(tmp_path, monkeypatch):
                         "type": "string",
                         "description": "Key used for cloud LLM providers.",
                         "secret": True,
+                    },
+                    "RAG_OPENAI_API_KEY": {
+                        "type": "string",
+                        "description": "Optional RAG provider credential.",
+                        "secret": True,
+                        "clearable": True,
                     },
                     "LLM_BACKEND": {
                         "type": "string",
@@ -69,6 +95,10 @@ def settings_env_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr("main._resolve_install_root", lambda: install_root)
     monkeypatch.setattr("main._resolve_runtime_env_path", lambda: env_path)
     monkeypatch.setattr("main.DATA_DIR", str(data_root))
+    monkeypatch.setattr(
+        "settings.request_agent_json",
+        lambda method, path, *, timeout: {"status": "ok"},
+    )
 
     def fake_env_update(raw_text):
         backup_dir = data_root / "config-backups"
@@ -99,6 +129,8 @@ def settings_env_fixture(tmp_path, monkeypatch):
         "install_root": install_root,
         "data_root": data_root,
         "env_path": env_path,
+        "example_path": example_path,
+        "schema_path": schema_path,
     }
 
 
@@ -116,6 +148,236 @@ def test_api_settings_env_masks_secret_values(test_client, settings_env_fixture)
     assert payload["fields"]["OPENAI_API_KEY"]["secret"] is True
     assert payload["values"]["LLM_BACKEND"] == "local"
     assert payload["fields"]["LLM_BACKEND"]["value"] == "local"
+    assert payload["agentAvailable"] is True
+
+
+def test_api_settings_env_does_not_treat_plural_tokens_as_a_secret(
+    test_client,
+    settings_env_fixture,
+):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8")
+        + "LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS=-1\n",
+        encoding="utf-8",
+    )
+    schema_path = settings_env_fixture["schema_path"]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["properties"]["LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS"] = {
+        "type": "integer",
+    }
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+
+    response = test_client.get(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["fields"]["LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS"]["secret"] is False
+    assert payload["values"]["LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS"] == "-1"
+
+
+def test_api_settings_env_masks_saves_and_live_reads_hf_token(
+    test_client, settings_env_fixture,
+):
+    env_path = settings_env_fixture["env_path"]
+    example_path = settings_env_fixture["example_path"]
+    schema_path = settings_env_fixture["schema_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "HF_TOKEN=hf_existing_read_token\n",
+        encoding="utf-8",
+    )
+    example_path.write_text(
+        example_path.read_text(encoding="utf-8")
+        + "# ════════════════════════════════\n"
+        + "# Provider and Hub Credentials\n"
+        + "# ════════════════════════════════\n"
+        + "HF_TOKEN=\n",
+        encoding="utf-8",
+    )
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["properties"]["HF_TOKEN"] = {
+        "type": "string",
+        "description": "Optional read token for private or gated Hugging Face repositories.",
+        "secret": True,
+    }
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+
+    read_response = test_client.get(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+    )
+
+    assert read_response.status_code == 200
+    read_payload = read_response.json()
+    assert read_payload["values"]["HF_TOKEN"] == ""
+    assert read_payload["fields"]["HF_TOKEN"]["value"] == ""
+    assert read_payload["fields"]["HF_TOKEN"]["hasValue"] is True
+    assert read_payload["fields"]["HF_TOKEN"]["secret"] is True
+    credentials = next(
+        section
+        for section in read_payload["sections"]
+        if section["title"] == "Provider and Hub Credentials"
+    )
+    assert "HF_TOKEN" in credentials["keys"]
+
+    save_response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"HF_TOKEN": "hf_replaced_read_token"}},
+    )
+
+    assert save_response.status_code == 200
+    save_payload = save_response.json()
+    assert "HF_TOKEN=hf_replaced_read_token" in env_path.read_text(encoding="utf-8")
+    assert save_payload["values"]["HF_TOKEN"] == ""
+    assert save_payload["fields"]["HF_TOKEN"]["hasValue"] is True
+    assert save_payload["applyPlan"]["status"] == "none"
+    assert save_payload["applyPlan"]["services"] == []
+
+    preserve_response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"HF_TOKEN": ""}},
+    )
+
+    assert preserve_response.status_code == 200
+    assert "HF_TOKEN=hf_replaced_read_token" in env_path.read_text(encoding="utf-8")
+
+
+def test_api_settings_env_marks_runtime_mode_read_only(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "ODS_MODE=local\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.get("/api/settings/env", headers=test_client.auth_headers)
+
+    assert response.status_code == 200
+    field = response.json()["fields"]["ODS_MODE"]
+    assert field["readOnly"] is True
+    assert "installer" in field["readOnlyReason"].lower()
+
+
+def test_api_settings_env_marks_model_context_and_recommendation_read_only(
+    test_client,
+    settings_env_fixture,
+):
+    keys = (
+        "CTX_SIZE",
+        "MAX_CONTEXT",
+        "MODEL_RECOMMENDED_MODEL",
+        "MODEL_RECOMMENDED_GGUF",
+        "MODEL_RECOMMENDED_CONTEXT",
+        "MODEL_RECOMMENDATION_SOURCE",
+        "MODEL_RECOMMENDATION_POLICY",
+        "MODEL_RECOMMENDATION_CONFIDENCE",
+        "MODEL_RECOMMENDATION_REASON",
+        "MODEL_RECOMMENDED_ALTERNATIVES",
+    )
+    schema_path = settings_env_fixture["schema_path"]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["properties"].update({
+        key: {"type": "integer" if "CONTEXT" in key else "string"}
+        for key in keys
+    })
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+
+    response = test_client.get(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+    )
+
+    assert response.status_code == 200
+    fields = response.json()["fields"]
+    for key in keys:
+        assert fields[key]["readOnly"] is True
+        assert fields[key]["readOnlyReason"]
+
+
+def test_api_settings_env_rejects_direct_context_override(
+    test_client,
+    settings_env_fixture,
+):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "CTX_SIZE=8192\n",
+        encoding="utf-8",
+    )
+    schema_path = settings_env_fixture["schema_path"]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["properties"]["CTX_SIZE"] = {"type": "integer"}
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    current = test_client.get(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+    ).json()["values"]
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {**current, "CTX_SIZE": "65536"},
+        },
+    )
+
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["issues"] == [{
+        "key": "CTX_SIZE",
+        "message": (
+            "The active context is managed by Model Manager so the runtime "
+            "and every model consumer remain synchronized."
+        ),
+    }]
+    assert "CTX_SIZE=65536" not in env_path.read_text(encoding="utf-8")
+
+
+def test_api_settings_env_rejects_runtime_mode_change(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "ODS_MODE=cloud\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"ODS_MODE": "local"}},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["issues"] == [{
+        "key": "ODS_MODE",
+        "message": "Runtime mode is selected by the installer and cannot be changed from the dashboard.",
+    }]
+    assert "ODS_MODE=cloud" in env_path.read_text(encoding="utf-8")
+
+
+def test_api_settings_env_allows_unchanged_runtime_mode(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "ODS_MODE=local\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {"ODS_MODE": "local", "WEBUI_AUTH": "false"},
+        },
+    )
+
+    assert response.status_code == 200
+    updated_env = env_path.read_text(encoding="utf-8")
+    assert "ODS_MODE=local" in updated_env
+    assert "WEBUI_AUTH=false" in updated_env
 
 
 def test_api_settings_env_preserves_existing_secret_when_blank(test_client, settings_env_fixture):
@@ -148,6 +410,53 @@ def test_api_settings_env_preserves_existing_secret_when_blank(test_client, sett
     assert payload["applyPlan"]["services"] == ["llama-server", "open-webui"]
 
 
+def test_api_settings_env_explicitly_clears_clearable_rag_secret(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {"RAG_OPENAI_API_KEY": ""},
+            "clearSecrets": ["RAG_OPENAI_API_KEY"],
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    updated_env = env_path.read_text(encoding="utf-8")
+    assert "RAG_OPENAI_API_KEY=\n" in updated_env
+    assert "RAG_OPENAI_API_KEY=rag-live-secret" not in updated_env
+    assert "OPENAI_API_KEY=sk-live-secret" in updated_env
+    assert payload["fields"]["RAG_OPENAI_API_KEY"]["hasValue"] is False
+    assert payload["applyPlan"]["services"] == ["open-webui"]
+    assert [action["id"] for action in payload["applyPlan"]["postApplyActions"]] == [
+        "open-webui-rag-sync",
+    ]
+
+
+def test_api_settings_env_rejects_clearing_non_clearable_secret(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {"OPENAI_API_KEY": ""},
+            "clearSecrets": ["OPENAI_API_KEY"],
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["issues"] == [{
+        "key": "OPENAI_API_KEY",
+        "message": "This secret cannot be cleared from the dashboard.",
+    }]
+    assert "OPENAI_API_KEY=sk-live-secret" in env_path.read_text(encoding="utf-8")
+
+
 def test_api_settings_env_rejects_raw_mode(test_client, settings_env_fixture):
     response = test_client.put(
         "/api/settings/env",
@@ -158,6 +467,29 @@ def test_api_settings_env_rejects_raw_mode(test_client, settings_env_fixture):
     assert response.status_code == 400
     payload = response.json()
     assert payload["detail"]["message"] == "Only form-based editing is supported for security reasons."
+
+
+def test_api_settings_env_rejects_model_identity_bypass(
+    test_client, settings_env_fixture,
+):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "LLM_MODEL=old-model\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"LLM_MODEL": "new-model"}},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["issues"] == [{
+        "key": "LLM_MODEL",
+        "message": "The active model is managed by Model Manager so model consumers stay synchronized.",
+    }]
+    assert "LLM_MODEL=old-model" in env_path.read_text(encoding="utf-8")
 
 
 def test_api_settings_env_rejects_new_unknown_keys(test_client, settings_env_fixture):
@@ -242,7 +574,7 @@ def test_api_settings_env_rejects_null_byte_in_value(test_client, settings_env_f
 def test_api_settings_env_save_returns_llama_apply_plan(test_client, settings_env_fixture):
     env_path = settings_env_fixture["env_path"]
     env_path.write_text(
-        env_path.read_text(encoding="utf-8") + "CTX_SIZE=8192\n",
+        env_path.read_text(encoding="utf-8") + "LLAMA_BATCH_SIZE=1024\n",
         encoding="utf-8",
     )
 
@@ -252,7 +584,7 @@ def test_api_settings_env_save_returns_llama_apply_plan(test_client, settings_en
         json={
             "mode": "form",
             "values": {
-                "CTX_SIZE": "16384",
+                "LLAMA_BATCH_SIZE": "2048",
             },
         },
     )
@@ -262,6 +594,61 @@ def test_api_settings_env_save_returns_llama_apply_plan(test_client, settings_en
     assert payload["applyPlan"]["status"] == "ready"
     assert payload["applyPlan"]["services"] == ["llama-server"]
     assert "llama-server" in payload["applyPlan"]["summary"]
+
+
+def test_api_settings_env_gpu_layer_change_recreates_llama_server(
+    test_client, settings_env_fixture,
+):
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8") + "N_GPU_LAYERS=99\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {
+                "N_GPU_LAYERS": "auto",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["values"]["N_GPU_LAYERS"] == "auto"
+    assert payload["applyPlan"]["status"] == "ready"
+    assert payload["applyPlan"]["services"] == ["llama-server"]
+
+
+def test_api_settings_env_save_uses_host_agent_canonical_value(
+    test_client, settings_env_fixture, monkeypatch,
+):
+    def fake_env_update(raw_text):
+        return {
+            "backup_path": "data/config-backups/.env.backup.test",
+            "enforced_values": {"WEBUI_AUTH": "true"},
+        }
+
+    monkeypatch.setattr("main._call_agent_env_update", fake_env_update)
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {
+                "WEBUI_AUTH": "false",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["values"]["WEBUI_AUTH"] == "true"
+    assert payload["fields"]["WEBUI_AUTH"]["value"] == "true"
 
 
 def test_api_settings_env_preserves_commented_empty_llama_args(test_client, settings_env_fixture):
@@ -348,6 +735,26 @@ def test_api_settings_env_apply_allows_hermes_services(test_client, monkeypatch)
     assert captured["service_ids"] == ["hermes", "hermes-proxy"]
 
 
+def test_api_settings_env_apply_allows_model_router(test_client, monkeypatch):
+    captured = {}
+
+    def fake_call(service_ids):
+        captured["service_ids"] = service_ids
+        return {"status": "ok"}
+
+    monkeypatch.setattr("main._call_agent_core_recreate", fake_call)
+
+    response = test_client.post(
+        "/api/settings/env/apply",
+        headers=test_client.auth_headers,
+        json={"service_ids": ["model-router"]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert captured["service_ids"] == ["model-router"]
+
+
 def test_api_settings_env_apply_rejects_disallowed_service(test_client):
     response = test_client.post(
         "/api/settings/env/apply",
@@ -357,6 +764,64 @@ def test_api_settings_env_apply_rejects_disallowed_service(test_client):
 
     assert response.status_code == 400
     assert "not eligible" in response.json()["detail"]["message"].lower()
+
+
+def test_active_settings_apply_services_excludes_disabled_compose(monkeypatch, tmp_path):
+    import main
+
+    install_root = tmp_path / "ods"
+    embeddings_dir = install_root / "extensions" / "services" / "embeddings"
+    embeddings_dir.mkdir(parents=True)
+    disabled = embeddings_dir / "compose.yaml.disabled"
+    disabled.write_text("services:\n  embeddings:\n    image: test\n", encoding="utf-8")
+    monkeypatch.setattr(main, "_resolve_install_root", lambda: install_root)
+    monkeypatch.setattr(main, "ALWAYS_ON_SERVICES", frozenset({"open-webui"}))
+
+    assert "embeddings" not in main._active_settings_apply_services()
+
+    disabled.rename(embeddings_dir / "compose.yaml")
+    assert "embeddings" in main._active_settings_apply_services()
+
+
+def test_check_host_agent_available_uses_shared_transport(monkeypatch):
+    import settings
+
+    calls = []
+
+    def fake_request(method, path, *, timeout):
+        calls.append((method, path, timeout))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(settings, "request_agent_json", fake_request)
+
+    assert settings._check_host_agent_available() is True
+    assert calls == [("GET", "/health", 3)]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param("unavailable", id="unavailable"),
+        pytest.param("http-error", id="http-error"),
+        pytest.param("protocol-error", id="protocol-error"),
+    ],
+)
+def test_check_host_agent_available_handles_typed_transport_errors(monkeypatch, error):
+    import settings
+    from host_agent_client import AgentHTTPError, AgentProtocolError, AgentUnavailable
+
+    failures = {
+        "unavailable": AgentUnavailable("connection refused"),
+        "http-error": AgentHTTPError(503, "not ready"),
+        "protocol-error": AgentProtocolError("invalid JSON"),
+    }
+
+    def fail(*args, **kwargs):
+        raise failures[error]
+
+    monkeypatch.setattr(settings, "request_agent_json", fail)
+
+    assert settings._check_host_agent_available() is False
 
 
 def test_settings_apply_plan_maps_hermes_env_keys():
@@ -384,6 +849,47 @@ def test_settings_apply_plan_maps_hermes_env_keys():
     assert plan["manualKeys"] == []
 
 
+def test_settings_apply_plan_restarts_hermes_for_dashboard_token_rotation():
+    from settings import _compute_env_apply_plan
+
+    plan = _compute_env_apply_plan(
+        {"HERMES_DASHBOARD_SESSION_TOKEN": "old-token"},
+        {"HERMES_DASHBOARD_SESSION_TOKEN": "new-token"},
+    )
+
+    assert plan["status"] == "ready"
+    assert plan["services"] == ["hermes"]
+    assert plan["manualKeys"] == []
+
+
+def test_settings_apply_plan_treats_public_urls_as_manual_restart():
+    from settings import _compute_env_apply_plan
+
+    previous = {
+        "OPEN_WEBUI_PUBLIC_URL": "",
+        "N8N_PUBLIC_URL": "",
+        "HERMES_PROXY_PUBLIC_URL": "",
+        "ODS_SERVICE_PUBLIC_URLS": "",
+    }
+    updated = {
+        "OPEN_WEBUI_PUBLIC_URL": "https://chat.example.test",
+        "N8N_PUBLIC_URL": "https://n8n.example.test",
+        "HERMES_PROXY_PUBLIC_URL": "https://hermes.example.test",
+        "ODS_SERVICE_PUBLIC_URLS": '{"comfyui":"https://comfy.example.test"}',
+    }
+
+    plan = _compute_env_apply_plan(previous, updated)
+
+    assert plan["status"] == "manual"
+    assert plan["services"] == []
+    assert plan["manualKeys"] == [
+        "HERMES_PROXY_PUBLIC_URL",
+        "N8N_PUBLIC_URL",
+        "ODS_SERVICE_PUBLIC_URLS",
+        "OPEN_WEBUI_PUBLIC_URL",
+    ]
+
+
 def test_settings_apply_plan_maps_agent_and_proxy_env_keys():
     from settings import _compute_env_apply_plan
 
@@ -403,6 +909,350 @@ def test_settings_apply_plan_maps_agent_and_proxy_env_keys():
     assert plan["status"] == "ready"
     assert plan["services"] == ["ape", "ods-proxy", "openclaw"]
     assert plan["manualKeys"] == []
+
+
+def test_settings_apply_plan_recreates_bundled_embedding_consumers():
+    from settings import _compute_env_apply_plan
+
+    plan = _compute_env_apply_plan(
+        {"EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5"},
+        {"EMBEDDING_MODEL": "BAAI/bge-m3"},
+    )
+
+    assert plan["status"] == "ready"
+    assert plan["services"] == ["embeddings", "open-webui"]
+    assert plan["manualKeys"] == []
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+
+
+def test_settings_apply_plan_preserves_external_rag_override():
+    from settings import _compute_env_apply_plan
+
+    previous = {
+        "EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5",
+        "RAG_EMBEDDING_MODEL": "external-v1",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    updated = {**previous, "EMBEDDING_MODEL": "BAAI/bge-m3"}
+
+    plan = _compute_env_apply_plan(previous, updated)
+
+    assert plan["services"] == ["embeddings"]
+    assert plan["postApplyActions"] == []
+
+
+def test_settings_apply_plan_recreates_external_rag_consumer_when_model_is_inherited():
+    from settings import _compute_env_apply_plan
+
+    previous = {
+        "EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    updated = {**previous, "EMBEDDING_MODEL": "BAAI/bge-m3"}
+
+    plan = _compute_env_apply_plan(previous, updated)
+
+    assert plan["services"] == ["embeddings", "open-webui"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+
+
+def test_settings_apply_plan_updates_consumer_and_stages_disabled_embeddings():
+    from settings import _compute_env_apply_plan
+
+    previous = {"EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5"}
+    updated = {"EMBEDDING_MODEL": "BAAI/bge-m3"}
+
+    plan = _compute_env_apply_plan(previous, updated, active_services={"open-webui"})
+
+    assert plan["status"] == "partial"
+    assert plan["services"] == ["open-webui"]
+    assert plan["inactiveServices"] == ["embeddings"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+    assert "will apply when they are enabled: embeddings" in plan["summary"]
+
+
+def test_settings_apply_plan_updates_external_consumer_when_bundled_embeddings_are_disabled():
+    from settings import _compute_env_apply_plan
+
+    previous = {
+        "EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    updated = {**previous, "EMBEDDING_MODEL": "BAAI/bge-m3"}
+
+    plan = _compute_env_apply_plan(previous, updated, active_services={"open-webui"})
+
+    assert plan["status"] == "partial"
+    assert plan["services"] == ["open-webui"]
+    assert plan["inactiveServices"] == ["embeddings"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+
+
+def test_settings_apply_plan_reindexes_explicit_rag_provider_change():
+    from settings import _compute_env_apply_plan
+
+    previous = {
+        "RAG_EMBEDDING_MODEL": "external-v1",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    updated = {
+        "RAG_EMBEDDING_MODEL": "external-v2",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v2",
+    }
+
+    plan = _compute_env_apply_plan(previous, updated)
+
+    assert plan["services"] == ["open-webui"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+
+
+def test_settings_apply_plan_returns_to_bundled_rag_after_clearing_overrides():
+    from settings import _compute_env_apply_plan, _empty_value_unsets_env_key
+
+    previous = {
+        "EMBEDDING_MODEL": "BAAI/bge-m3",
+        "RAG_EMBEDDING_MODEL": "external-v2",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    updated = {"EMBEDDING_MODEL": "BAAI/bge-m3"}
+
+    assert _empty_value_unsets_env_key("RAG_EMBEDDING_MODEL", {"type": "string"}) is True
+    assert _empty_value_unsets_env_key("RAG_OPENAI_API_BASE_URL", {"type": "string"}) is True
+    plan = _compute_env_apply_plan(previous, updated)
+
+    assert plan["services"] == ["open-webui"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+        "open-webui-rag-reindex",
+    ]
+
+
+def test_settings_apply_plan_syncs_rag_credential_without_reindex():
+    from settings import _compute_env_apply_plan
+
+    plan = _compute_env_apply_plan(
+        {"RAG_OPENAI_API_KEY": "old-secret"},
+        {"RAG_OPENAI_API_KEY": "new-secret"},
+    )
+
+    assert plan["services"] == ["open-webui"]
+    assert [action["id"] for action in plan["postApplyActions"]] == [
+        "open-webui-rag-sync",
+    ]
+
+
+def test_settings_validation_rejects_gguf_embedding_artifact():
+    from settings import _build_env_fields, _validate_env_values
+
+    values = {"EMBEDDING_MODEL": "someone/bge-m3-Q4_K_M-GGUF"}
+    fields = _build_env_fields(
+        {"EMBEDDING_MODEL": {"type": "string"}}, set(), values,
+    )
+
+    issues = _validate_env_values(values, fields)
+
+    assert issues[0]["key"] == "EMBEDDING_MODEL"
+    assert "GGUF/Q4" in issues[0]["message"]
+
+
+def test_settings_validation_rejects_invalid_embeddings_memory_limit():
+    from settings import _build_env_fields, _validate_env_values
+
+    values = {"EMBEDDINGS_MEMORY_LIMIT": "lots"}
+    fields = _build_env_fields(
+        {"EMBEDDINGS_MEMORY_LIMIT": {"type": "string"}}, set(), values,
+    )
+
+    issues = _validate_env_values(values, fields)
+
+    assert issues == [{
+        "key": "EMBEDDINGS_MEMORY_LIMIT",
+        "message": "Must be a positive Docker memory value such as 4096M, 4G, or 6GB.",
+    }]
+
+
+def test_settings_validation_accepts_compose_memory_units():
+    from settings import _build_env_fields, _validate_env_values
+
+    for value in ("4096M", "4G", "6GB", "4294967296"):
+        values = {"EMBEDDINGS_MEMORY_LIMIT": value}
+        fields = _build_env_fields(
+            {"EMBEDDINGS_MEMORY_LIMIT": {"type": "string"}}, set(), values,
+        )
+        assert _validate_env_values(values, fields) == []
+
+
+@pytest.mark.parametrize("value", ["auto", "all", "0", "99", "999"])
+def test_settings_validation_accepts_gpu_layer_modes_and_counts(value):
+    from settings import _validate_env_values
+
+    assert _validate_env_values(
+        {"N_GPU_LAYERS": value},
+        {"N_GPU_LAYERS": {"type": "string"}},
+    ) == []
+
+
+def test_settings_serialization_normalizes_gpu_layer_whitespace():
+    from settings import _serialize_form_values
+
+    assert _serialize_form_values(
+        {"N_GPU_LAYERS": "  all  "},
+        {"N_GPU_LAYERS": {"type": "string"}},
+    ) == {"N_GPU_LAYERS": "all"}
+
+
+@pytest.mark.parametrize("value", ["-1", "99.5", "automatic", "AUTO", "999;exit 1"])
+def test_settings_validation_rejects_invalid_gpu_layer_values(value):
+    from settings import _validate_env_values
+
+    assert _validate_env_values(
+        {"N_GPU_LAYERS": value},
+        {"N_GPU_LAYERS": {"type": "string"}},
+    ) == [{
+        "key": "N_GPU_LAYERS",
+        "message": "Must be auto, all, or a non-negative whole number.",
+    }]
+
+
+def test_settings_validation_rejects_invalid_rag_base_url():
+    from settings import _build_env_fields, _validate_env_values
+
+    values = {"RAG_OPENAI_API_BASE_URL": "embeddings:80/v1"}
+    fields = _build_env_fields(
+        {"RAG_OPENAI_API_BASE_URL": {"type": "string"}}, set(), values,
+    )
+
+    assert _validate_env_values(values, fields) == [{
+        "key": "RAG_OPENAI_API_BASE_URL",
+        "message": "Must be an HTTP(S) OpenAI-compatible embeddings base URL.",
+    }]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://",
+        "https://:443/v1",
+        "https://example.test:70000/v1",
+        "https://user:secret@example.test/v1",
+        "https://example.test/v1#fragment",
+        "https://example.test\\v1",
+        "https://example.test:999999999999999999999/v1",
+    ],
+)
+def test_settings_validation_rejects_malformed_rag_endpoints(value):
+    from settings import _validate_env_values
+
+    assert _validate_env_values(
+        {"RAG_OPENAI_API_BASE_URL": value},
+        {"RAG_OPENAI_API_BASE_URL": {"type": "string"}},
+    ) == [{
+        "key": "RAG_OPENAI_API_BASE_URL",
+        "message": "Must be an HTTP(S) OpenAI-compatible embeddings base URL.",
+    }]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://embeddings:80/v1",
+        "https://embeddings.example.test/v1?tenant=ods",
+        "http://127.0.0.1:8090/v1",
+        "http://[::1]:8090/v1",
+    ],
+)
+def test_settings_validation_accepts_well_formed_rag_endpoints(value):
+    from settings import _validate_env_values
+
+    assert _validate_env_values(
+        {"RAG_OPENAI_API_BASE_URL": value},
+        {"RAG_OPENAI_API_BASE_URL": {"type": "string"}},
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "someone/bge-m3-Q4_K_M",
+        "someone/bge-m3-q8_0",
+        "someone/bge-m3-GGML",
+    ],
+)
+def test_settings_validation_rejects_quantized_embedding_artifact_names(value):
+    from settings import _validate_env_values
+
+    issues = _validate_env_values(
+        {"EMBEDDING_MODEL": value},
+        {"EMBEDDING_MODEL": {"type": "string"}},
+    )
+
+    assert issues and issues[0]["key"] == "EMBEDDING_MODEL"
+
+
+def test_settings_validation_rejects_bundled_model_mismatch():
+    from settings import _build_env_fields, _validate_env_values
+
+    values = {
+        "EMBEDDING_MODEL": "BAAI/bge-m3",
+        "RAG_EMBEDDING_MODEL": "BAAI/bge-base-en-v1.5",
+        "RAG_OPENAI_API_BASE_URL": "http://embeddings:80/v1",
+    }
+    fields = _build_env_fields(
+        {key: {"type": "string"} for key in values}, set(), values,
+    )
+
+    issues = _validate_env_values(values, fields)
+
+    assert issues == [{
+        "key": "RAG_EMBEDDING_MODEL",
+        "message": (
+            "Bundled TEI serves EMBEDDING_MODEL only. Leave this override empty "
+            "to inherit it, or set RAG_OPENAI_API_BASE_URL to the external "
+            "provider that serves this different model."
+        ),
+    }]
+
+
+def test_settings_validation_allows_external_model_override():
+    from settings import _build_env_fields, _validate_env_values
+
+    values = {
+        "EMBEDDING_MODEL": "BAAI/bge-m3",
+        "RAG_EMBEDDING_MODEL": "external-v2",
+        "RAG_OPENAI_API_BASE_URL": "https://embeddings.example.test/v1",
+    }
+    fields = _build_env_fields(
+        {key: {"type": "string"} for key in values}, set(), values,
+    )
+
+    assert _validate_env_values(values, fields) == []
+def test_settings_apply_plan_treats_hf_token_as_live_read():
+    from settings import _compute_env_apply_plan
+
+    plan = _compute_env_apply_plan(
+        {"HF_TOKEN": "hf_old_token"},
+        {"HF_TOKEN": "hf_new_token"},
+    )
+
+    assert plan["status"] == "none"
+    assert plan["services"] == []
+    assert plan["manualKeys"] == []
+    assert plan["summary"] == "No service recreation is required for the saved keys."
 
 
 # --- Render round-trip fidelity ---
@@ -501,6 +1351,142 @@ def test_render_env_preserves_commented_key_absent_from_values(commented_example
     assert any(line.lstrip().startswith("# LLAMA_ARG_TENSOR_SPLIT=") for line in lines)
 
 
+@pytest.fixture()
+def repeated_key_template(tmp_path, monkeypatch):
+    """A template that repeats keys the way the real .env.example does: the
+    same commented default offered in two sections (VIDEO_GID, LLAMA_CPU_LIMIT),
+    and a prose comment that happens to start with ``# KEY=`` (ODS_MODE)."""
+    example_path = tmp_path / ".env.example"
+    example_path.write_text(
+        "ODS_MODE=local\n"
+        "# ODS_MODE=cloud and REMOTE_LLM_ENABLED=true. Provider API keys, peer tokens,\n"
+        "# and routing state live elsewhere.\n"
+        "# VIDEO_GID=44                       # Host 'video' group GID (AMD)\n"
+        "# LLAMA_CPU_LIMIT=12.0       # Auto-generated\n"
+        "# --- Strix Halo ---\n"
+        "# VIDEO_GID=44               # `getent group video | cut -d: -f3`\n"
+        "# LLAMA_CPU_LIMIT=8.0\n",
+        encoding="utf-8",
+    )
+
+    def fake_resolve_template(name: str):
+        if name == ".env.example":
+            return example_path
+        return tmp_path / name
+
+    monkeypatch.setattr("main._resolve_template_path", fake_resolve_template)
+    return example_path
+
+
+def _assignment_lines(rendered: str, key: str) -> list[str]:
+    return [line for line in rendered.splitlines() if line.startswith(f"{key}=")]
+
+
+@pytest.mark.parametrize("template", [
+    "# VIDEO_GID=44\nVIDEO_GID=44\n",
+    "VIDEO_GID=44\nVIDEO_GID=992\n",
+])
+def test_render_env_mixed_and_active_repetitions_assign_once(repeated_key_template, template):
+    from main import _render_env_from_values
+
+    repeated_key_template.write_text(template, encoding="utf-8")
+    assert _assignment_lines(_render_env_from_values({"VIDEO_GID": "7"}), "VIDEO_GID") == ["VIDEO_GID=7"]
+
+
+def test_render_env_unset_comment_does_not_suppress_later_active_key(repeated_key_template):
+    from main import _render_env_from_values
+
+    repeated_key_template.write_text("# VIDEO_GID=44\nVIDEO_GID=992\n", encoding="utf-8")
+    rendered = _render_env_from_values({})
+    assert _assignment_lines(rendered, "VIDEO_GID") == ["VIDEO_GID="]
+    assert "# VIDEO_GID=44" in rendered.splitlines()
+
+
+def test_render_env_assigns_repeated_template_key_once(repeated_key_template):
+    """Every commented occurrence of a key used to be rewritten into an
+    assignment, so a value for VIDEO_GID came out twice and validate-env.sh
+    rejected the saved file. Only the first occurrence may become the
+    assignment; later ones stay comments."""
+    from main import _render_env_from_values
+
+    rendered = _render_env_from_values({"ODS_MODE": "local", "VIDEO_GID": "44", "LLAMA_CPU_LIMIT": "1.0"})
+    lines = rendered.splitlines()
+
+    assert _assignment_lines(rendered, "VIDEO_GID") == ["VIDEO_GID=44"]
+    assert _assignment_lines(rendered, "LLAMA_CPU_LIMIT") == ["LLAMA_CPU_LIMIT=1.0"]
+    assert _assignment_lines(rendered, "ODS_MODE") == ["ODS_MODE=local"]
+    # The second offers of the same default survive as comments, in place.
+    assert "# VIDEO_GID=44               # `getent group video | cut -d: -f3`" in lines
+    assert "# LLAMA_CPU_LIMIT=8.0" in lines
+    # Prose that merely starts with "# KEY=" is not an assignment site.
+    assert "# ODS_MODE=cloud and REMOTE_LLM_ENABLED=true. Provider API keys, peer tokens," in lines
+
+
+def test_render_env_repeated_key_absent_from_values_stays_commented(repeated_key_template):
+    from main import _render_env_from_values
+
+    rendered = _render_env_from_values({"ODS_MODE": "local"})
+    assert _assignment_lines(rendered, "VIDEO_GID") == []
+    assert sum(line.startswith("# VIDEO_GID=") for line in rendered.splitlines()) == 2
+
+
+def test_render_env_real_template_never_duplicates_a_key(monkeypatch):
+    """Against the repository's own .env.example: give every key it mentions a
+    value and make sure no key is assigned twice. Guards the template as much
+    as the renderer, since a new repeated section would trip validate-env.sh."""
+    import re
+
+    from main import _render_env_from_values
+
+    example_path = Path(__file__).resolve().parents[4] / ".env.example"
+    assert example_path.exists(), example_path
+
+    def fake_resolve_template(name: str):
+        if name == ".env.example":
+            return example_path
+        return example_path.parent / name
+
+    monkeypatch.setattr("main._resolve_template_path", fake_resolve_template)
+    mentioned = re.findall(r"^\s*#?\s*([A-Za-z_][A-Za-z0-9_]*)=", example_path.read_text(encoding="utf-8"), re.M)
+    rendered = _render_env_from_values({key: "x" for key in mentioned})
+
+    assigned = [line.split("=", 1)[0] for line in rendered.splitlines() if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", line)]
+    duplicates = sorted({key for key in assigned if assigned.count(key) > 1})
+    assert duplicates == [], f"rendered .env assigns keys more than once: {duplicates}"
+    assert set(assigned) == set(mentioned)
+
+
+def test_settings_env_save_assigns_repeated_template_key_once(test_client, settings_env_fixture):
+    """End to end through PUT /api/settings/env: a key that .env.example offers
+    twice (VIDEO_GID in the AMD and Strix Halo sections) must land in .env as
+    one assignment, so the saved file keeps passing validate-env.sh."""
+    example_path = settings_env_fixture["example_path"]
+    schema_path = settings_env_fixture["schema_path"]
+
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["properties"]["VIDEO_GID"] = {"type": "integer", "description": "video group GID"}
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    example_path.write_text(
+        example_path.read_text(encoding="utf-8")
+        + "# VIDEO_GID=44                       # Host 'video' group GID (AMD)\n"
+        + "# --- Strix Halo ---\n"
+        + "# VIDEO_GID=44               # `getent group video | cut -d: -f3`\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"VIDEO_GID": "44"}},
+    )
+    assert response.status_code == 200, response.text
+
+    saved = settings_env_fixture["env_path"].read_text(encoding="utf-8")
+    assert _assignment_lines(saved, "VIDEO_GID") == ["VIDEO_GID=44"]
+    assigned = [line.split("=", 1)[0] for line in saved.splitlines() if line and line[0] not in "#" and "=" in line]
+    assert len(assigned) == len(set(assigned)), f"duplicate assignments in saved .env: {assigned}"
+
+
 # --- Production schema secret-flag coverage ---
 
 
@@ -514,6 +1500,7 @@ def test_render_env_preserves_commented_key_absent_from_values(commented_example
         "LIVEKIT_API_KEY",
         "AUDIO_STT_OPENAI_API_KEY",
         "AUDIO_TTS_OPENAI_API_KEY",
+        "RAG_OPENAI_API_KEY",
     ],
 )
 def test_production_schema_marks_provider_api_keys_secret(key):
@@ -532,6 +1519,29 @@ def test_production_schema_marks_provider_api_keys_secret(key):
     assert entry.get("secret") is True, f"{key} must have 'secret': true in .env.schema.json"
 
 
+def test_production_schema_only_allows_explicit_rag_secret_removal():
+    import pathlib
+
+    schema_path = pathlib.Path(__file__).resolve().parents[4] / ".env.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    clearable = {
+        key for key, definition in schema["properties"].items()
+        if definition.get("clearable") is True
+    }
+    assert clearable == {"RAG_OPENAI_API_KEY"}
+
+
+def test_production_schema_protects_hermes_dashboard_session_token():
+    import pathlib
+
+    schema_path = pathlib.Path(__file__).resolve().parents[4] / ".env.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    entry = schema["properties"]["HERMES_DASHBOARD_SESSION_TOKEN"]
+
+    assert entry["secret"] is True
+    assert entry["minLength"] >= 32
+
+
 def test_env_example_keys_are_present_in_schema():
     """Every documented .env.example key should be editable in Settings."""
     import pathlib
@@ -547,3 +1557,199 @@ def test_env_example_keys_are_present_in_schema():
     schema_keys = set(schema.get("properties", {}))
 
     assert documented_keys - schema_keys == set()
+
+
+# --- Render quoting: values Compose would interpolate or truncate ---
+
+
+def test_render_env_quotes_values_compose_would_rewrite(commented_example_template):
+    """Values the dashboard writes back must read the same for Compose and ODS.
+
+    Docker Compose interpolates ``$NAME`` in unquoted values and cuts them at
+    the first `` #``; a password saved as ``hunter$two`` used to reach the
+    container as ``hunter``. Such values are written single-quoted (literal
+    for Compose, ``lib/safe-env.sh`` and ``strip_matching_quotes``); plain
+    values keep their bare form so existing files stay byte-identical.
+    """
+    from main import _render_env_from_values
+    from settings import _parse_env_text
+
+    values = {
+        "LLM_BACKEND": "local",
+        "N8N_PASS": "hunter$two",
+        "OPENCLAW_TOKEN": "token #1",
+        "LLM_MODEL": "it's $5",
+    }
+    rendered = _render_env_from_values(values)
+    lines = rendered.splitlines()
+    assert "LLM_BACKEND=local" in lines
+    assert "N8N_PASS='hunter$two'" in lines
+    assert "OPENCLAW_TOKEN='token #1'" in lines
+    assert 'LLM_MODEL="it\'s \\$5"' in lines
+
+    reparsed, issues = _parse_env_text(rendered)
+    assert issues == []
+    assert reparsed["N8N_PASS"] == "hunter$two"
+    assert reparsed["OPENCLAW_TOKEN"] == "token #1"
+
+
+def test_api_settings_env_save_quotes_interpolation_sensitive_secret(test_client, settings_env_fixture):
+    env_path = settings_env_fixture["env_path"]
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={
+            "mode": "form",
+            "values": {"OPENAI_API_KEY": "sk-live $ecret #1"},
+        },
+    )
+
+    assert response.status_code == 200
+    updated_env = env_path.read_text(encoding="utf-8")
+    assert "OPENAI_API_KEY='sk-live $ecret #1'" in updated_env.splitlines()
+
+    from settings import _parse_env_text
+
+    saved_values, _ = _parse_env_text(updated_env)
+    assert saved_values["OPENAI_API_KEY"] == "sk-live $ecret #1"
+    assert response.json()["fields"]["OPENAI_API_KEY"]["hasValue"] is True
+
+
+def test_rendered_env_values_match_bash_reader(tmp_path):
+    """``lib/safe-env.sh`` (ods-cli) must decode what the dashboard writes."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    safe_env = Path(__file__).resolve().parents[4] / "lib" / "safe-env.sh"
+    if not safe_env.is_file() or shutil.which("bash") is None:
+        pytest.skip("lib/safe-env.sh or bash not available in this checkout")
+
+    from main import _render_env_from_values
+
+    values = {
+        "PLAIN": "value",
+        "DOLLAR": "hunter$two",
+        "HASH": "token #1",
+        "PADDED": "  padded  ",
+        "MIXED": "it's $5 \"q\" back\\slash",
+    }
+    env_file = tmp_path / ".env"
+    env_file.write_text(_render_env_from_values(values), encoding="utf-8")
+
+    script = (
+        f". '{safe_env}'; load_env_file '{env_file}'; "
+        + " ".join(f"printf '%s\\0' \"${key}\";" for key in values)
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, check=True)
+    decoded = out.stdout.decode("utf-8").split("\0")[: len(values)]
+    assert decoded == list(values.values())
+
+
+def test_api_settings_env_save_keeps_compose_comment_semantics(test_client, settings_env_fixture):
+    """A hand-written inline comment must not be frozen into the value on save.
+
+    Compose reads ``OPENAI_API_KEY=sk-live-secret   # rotate me`` as
+    ``sk-live-secret``; the Settings page must read and write back the same.
+    """
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        "OPENAI_API_KEY=sk-live-secret   # rotate me\n"
+        "RAG_OPENAI_API_KEY=\"rag-live-secret\" # trailing note\n"
+        "LLM_BACKEND=local\n"
+        "WEBUI_AUTH=true\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.put(
+        "/api/settings/env",
+        headers=test_client.auth_headers,
+        json={"mode": "form", "values": {"LLM_BACKEND": "cloud"}},
+    )
+
+    assert response.status_code == 200
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    assert "OPENAI_API_KEY=sk-live-secret" in lines
+    assert "RAG_OPENAI_API_KEY=rag-live-secret" in lines
+    assert "LLM_BACKEND=cloud" in lines
+
+
+def test_api_settings_env_second_save_does_not_double_escape(test_client, settings_env_fixture):
+    """Saving twice must be idempotent for values that use the escape set."""
+    env_path = settings_env_fixture["env_path"]
+    from settings import _parse_env_text
+
+    for _ in range(2):
+        response = test_client.put(
+            "/api/settings/env",
+            headers=test_client.auth_headers,
+            json={"mode": "form", "values": {"OPENAI_API_KEY": "it's $5 \"q\""}},
+        )
+        assert response.status_code == 200
+        saved, _issues = _parse_env_text(env_path.read_text(encoding="utf-8"))
+        assert saved["OPENAI_API_KEY"] == "it's $5 \"q\""
+    assert 'OPENAI_API_KEY="it\'s \\$5 \\"q\\""' in env_path.read_text(encoding="utf-8").splitlines()
+
+
+def test_api_settings_env_masks_extension_keys_outside_the_schema(test_client, settings_env_fixture):
+    """Extension-written credentials that the schema does not describe must be
+    masked by name. LibreChat's compose requires CREDS_KEY and
+    LIBRECHAT_MEILI_KEY in .env (``${CREDS_KEY:?...}``), so they exist as
+    local overrides; they used to come back in cleartext with secret=false.
+    """
+    env_path = settings_env_fixture["env_path"]
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8")
+        + "CREDS_KEY=creds-leak-value\n"
+        + "LIBRECHAT_MEILI_KEY=meili-leak-value\n"
+        + "GOOGLE_KEY=google-leak-value\n"
+        + "ODS_ROUTER_INTERNAL_KEY=router-leak-value\n"
+        + "LANGFUSE_PROJECT_PUBLIC_KEY=pk-lf-visible\n"
+        + "TLS_KEY_FILE=/etc/ods/tls.key\n",
+        encoding="utf-8",
+    )
+
+    response = test_client.get("/api/settings/env", headers=test_client.auth_headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    body = json.dumps(payload)
+    for key, sentinel in (
+        ("CREDS_KEY", "creds-leak-value"),
+        ("LIBRECHAT_MEILI_KEY", "meili-leak-value"),
+        ("GOOGLE_KEY", "google-leak-value"),
+        ("ODS_ROUTER_INTERNAL_KEY", "router-leak-value"),
+    ):
+        assert payload["fields"][key]["secret"] is True, key
+        assert payload["fields"][key]["hasValue"] is True, key
+        assert payload["values"][key] == "", key
+        assert sentinel not in body, key
+    # Precision: a public key and a key *file path* are not credentials.
+    assert payload["fields"]["LANGFUSE_PROJECT_PUBLIC_KEY"]["secret"] is False
+    assert payload["values"]["LANGFUSE_PROJECT_PUBLIC_KEY"] == "pk-lf-visible"
+    assert payload["fields"]["TLS_KEY_FILE"]["secret"] is False
+    assert payload["values"]["TLS_KEY_FILE"] == "/etc/ods/tls.key"
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("CREDS_KEY", True),
+        ("GOOGLE_KEY", True),
+        ("OPENROUTER_KEY", True),
+        ("LIBRECHAT_MEILI_KEY", True),
+        ("ODS_FLEET_PROBE_KEY", True),
+        ("BEDROCK_AWS_SECRET_ACCESS_KEY", True),
+        ("LANGFUSE_PROJECT_PUBLIC_KEY", False),
+        ("SHIELD_API_KEY_PATH", True),   # already matched by API_KEY before this change
+        ("TLS_KEY_FILE", False),
+        ("LLAMA_ARG_CACHE_TYPE_K", False),
+        ("LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS", False),
+        ("KEYBOARD_LAYOUT", False),
+    ],
+)
+def test_is_secret_field_name_heuristic(key, expected):
+    from settings import _is_secret_field
+
+    assert _is_secret_field(key) is expected

@@ -1,11 +1,15 @@
 """Tests for ods-host-agent.py — _parse_mem_value and _iso_now."""
 
+import hashlib
 import importlib.util
 import io
 import json
+import logging
 import os
+import stat
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path, PurePosixPath
@@ -24,12 +28,134 @@ _parse_mem_value = _mod._parse_mem_value
 _iso_now = _mod._iso_now
 _to_bash_path = _mod._to_bash_path
 _resolve_agent_bind_addr = _mod._resolve_agent_bind_addr
+_disable_conflicting_macos_bridge = _mod._disable_conflicting_macos_bridge
 resolve_compose_flags = _mod.resolve_compose_flags
 validate_core_recreate_ids = _mod.validate_core_recreate_ids
 invalidate_compose_cache = _mod.invalidate_compose_cache
 _post_install_core_recreate = _mod._post_install_core_recreate
 _split_nmcli_terse = _mod._split_nmcli_terse
 _request_server_shutdown = _mod._request_server_shutdown
+
+
+@pytest.mark.parametrize("value", [
+    "it's $5 \"q\" back\\slash", "  model #1  ", r"C:\models\file.gguf", "ordinary",
+])
+def test_load_env_reads_dashboard_writer(tmp_path, value):
+    from env_values import quote_env_value
+
+    path = tmp_path / ".env"
+    path.write_text("VALUE=" + quote_env_value(value) + "\n", encoding="utf-8")
+    assert _mod.load_env(path)["VALUE"] == value
+
+
+def test_load_env_retains_legacy_shell_quoted_values(tmp_path):
+    path = tmp_path / ".env"
+    value = "it's $5"
+    path.write_text(_mod._env_assignment("VALUE", value) + "\n", encoding="utf-8")
+    assert _mod.load_env(path)["VALUE"] == value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_opencode_config(monkeypatch, tmp_path):
+    """Keep host-agent integration tests out of the user's OpenCode config."""
+    config_dir = tmp_path / "isolated-home" / ".config" / "opencode"
+    monkeypatch.setattr(
+        _mod,
+        "_opencode_config_paths",
+        lambda: (config_dir / "opencode.json", config_dir / "config.json"),
+    )
+
+
+def _backend_projection(url):
+    return {"status": "ok", "model_loaded": "selected", "all_models_loaded": [
+        {"model_name": "selected", "recipe": "llamacpp", "backend_url": url},
+    ]}
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.com:8001/v1", "http://localhost:8001/v1",
+    "http://127.0.0.1:8001/other", "https://127.0.0.1:8001/v1",
+    "http://user:secret@127.0.0.1:8001/v1", "http://127.0.0.1/v1",
+    "http://127.0.0.1:8001/v1?key=secret", "http://127.0.0.1:8001/v1#fragment",
+    "http://127.0.0.1:99999/v1", "http://127.0.0.1:8001/\nv1", None,
+])
+def test_lemonade_backend_rejects_untrusted_endpoints(monkeypatch, url):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid backend metadata must not initiate network I/O")
+    monkeypatch.setattr(_mod.urllib_request, "build_opener", unexpected)
+    assert _mod._lemonade_backend_health(_backend_projection(url)) == "unavailable"
+
+
+def test_lemonade_backend_real_health_no_proxy_headers_or_redirect(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests = []
+    mode = ["ok"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, dict(self.headers)))
+            self.send_response(302 if mode[0] == "redirect" else 200)
+            if mode[0] == "redirect":
+                self.send_header("Location", "/redirect-target")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": mode[0]}).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("LEMONADE_API_KEY", "must-not-forward")
+    payload = _backend_projection(f"http://127.0.0.1:{server.server_port}/v1")
+    try:
+        assert _mod._lemonade_backend_health(payload) == "ok"
+        mode[0] = "loading"
+        assert _mod._lemonade_backend_health(payload) == "unavailable"
+        mode[0] = "redirect"
+        assert _mod._lemonade_backend_health(payload) == "unavailable"
+        assert [path for path, _ in requests] == ["/health"] * 3
+        assert all("Authorization" not in headers and "Cookie" not in headers
+                   for _, headers in requests)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+    assert _mod._lemonade_backend_health(payload) == "unavailable"
+
+
+def test_windows_llm_dead_child_overrides_stale_health_and_stats(monkeypatch, tmp_path):
+    monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+    monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+    projection = _backend_projection("http://127.0.0.1:8001/v1")
+
+    class Response(io.BytesIO):
+        pass
+
+    def fetch(request, timeout):
+        data = projection if request.full_url.endswith("/health") else {
+            "tokens_per_second": 100, "output_tokens": 20,
+        }
+        return Response(json.dumps(data).encode())
+
+    monkeypatch.setattr(_mod.urllib_request, "urlopen", fetch)
+    monkeypatch.setattr(_mod, "_lemonade_backend_health", lambda value: "unavailable")
+    result = _mod._windows_llm_status()
+    assert result["health"]["status"] == "error"
+    assert result["health"]["backend_status"] == "unavailable"
+    assert result["stats"] is None
+    assert "backend_url" not in json.dumps(result)
+
+
+def test_lemonade_backend_legacy_and_ambiguous_projection():
+    assert _mod._lemonade_backend_health({"status": "ok"}) is None
+    projection = _backend_projection("http://127.0.0.1:8001/v1")
+    projection["all_models_loaded"] *= 2
+    assert _mod._lemonade_backend_health(projection) == "unavailable"
 
 
 def can_create_symlinks(tmp_path: Path) -> bool:
@@ -41,6 +167,88 @@ def can_create_symlinks(tmp_path: Path) -> bool:
     except (OSError, NotImplementedError):
         return False
     return link.is_symlink()
+
+
+def test_host_agent_model_library_accepts_only_integrity_pinned_hub_imports(monkeypatch, tmp_path):
+    install_dir = tmp_path / "ods"
+    (install_dir / "config").mkdir(parents=True)
+    (install_dir / "data").mkdir()
+    (install_dir / "config" / "model-library.json").write_text(
+        json.dumps({"models": [{"id": "curated", "gguf_file": "curated.gguf"}]}),
+        encoding="utf-8",
+    )
+    imported = {
+        "id": "hf-community",
+        "source": "huggingface",
+        "gguf_file": "hf-community-Q4_K_M.gguf",
+        "gguf_url": "https://huggingface.co/org/repo/resolve/" + ("a" * 40) + "/model.gguf",
+        "gguf_sha256": "b" * 64,
+        "size_bytes": 4096,
+    }
+    (install_dir / "data" / "model-imports.json").write_text(
+        json.dumps({"version": 1, "models": [imported]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+
+    records = _mod._load_model_library_records()
+
+    assert [item["id"] for item in records] == ["curated", "hf-community"]
+    assert _mod._model_download_manifest(records[1])["artifacts"][0]["size_bytes"] == 4096
+
+
+def test_host_agent_model_library_rejects_import_collision(monkeypatch, tmp_path):
+    install_dir = tmp_path / "ods"
+    (install_dir / "config").mkdir(parents=True)
+    (install_dir / "data").mkdir()
+    (install_dir / "config" / "model-library.json").write_text(
+        json.dumps({"models": [{"id": "curated", "gguf_file": "curated.gguf"}]}),
+        encoding="utf-8",
+    )
+    (install_dir / "data" / "model-imports.json").write_text(
+        json.dumps({"models": [{
+            "id": "curated",
+            "source": "huggingface",
+            "gguf_file": "other.gguf",
+            "gguf_url": "https://huggingface.co/org/repo/resolve/" + ("a" * 40) + "/model.gguf",
+            "gguf_sha256": "b" * 64,
+            "size_bytes": 4096,
+        }]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+
+    with pytest.raises(RuntimeError, match="collides"):
+        _mod._load_model_library_records()
+
+
+@pytest.fixture
+def host_agent_wire_client(monkeypatch):
+    """Point the shared sync transport at a test server with isolated state."""
+    import host_agent_client
+
+    def reset_client():
+        client = host_agent_client._sync_client
+        if client is not None and not client.is_closed:
+            client.close()
+        host_agent_client._sync_client = None
+
+    def configure(port, *, key="wire-test-secret"):
+        reset_client()
+        monkeypatch.setattr(
+            host_agent_client,
+            "AGENT_URL",
+            f"http://127.0.0.1:{port}",
+        )
+        monkeypatch.setattr(
+            host_agent_client,
+            "_headers",
+            lambda: {"Authorization": f"Bearer {key}"},
+        )
+
+    reset_client()
+    yield configure
+    reset_client()
 
 
 class TestHostAgentShutdown:
@@ -70,11 +278,45 @@ class TestHostAgentShutdown:
         assert "shutdown" in calls
 
 
+class TestProgressWrites:
+
+    def test_write_progress_retries_windows_replace_race(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(_mod.time, "sleep", lambda _seconds: None)
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(src, dst):
+            calls.append((src, dst))
+            if len(calls) == 1:
+                raise PermissionError("[WinError 5] Access is denied")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(_mod.os, "replace", flaky_replace)
+
+        _mod._write_progress("aider", "pulling", "Downloading image...")
+
+        progress = tmp_path / "extension-progress" / "aider.json"
+        assert len(calls) == 2
+        assert progress.exists()
+        payload = json.loads(progress.read_text(encoding="utf-8"))
+        assert payload["service_id"] == "aider"
+        assert payload["status"] == "pulling"
+        assert payload["phase_label"] == "Downloading image..."
+
+
 class TestResolveAgentBindAddr:
 
     def test_explicit_bind_wins(self):
         assert _resolve_agent_bind_addr({"ODS_AGENT_BIND": "0.0.0.0"}, "Linux") == "0.0.0.0"
         assert _resolve_agent_bind_addr({"ODS_AGENT_BIND": "192.168.1.10"}, "Linux") == "192.168.1.10"
+
+    def test_darwin_ipv6_wildcard_uses_ipv4_all_interfaces(self):
+        assert _resolve_agent_bind_addr({"ODS_AGENT_BIND": "::"}, "Darwin") == "0.0.0.0"
+
+    @pytest.mark.parametrize("system_name", ["Linux", "Windows"])
+    def test_non_darwin_ipv6_wildcard_is_unchanged(self, system_name):
+        assert _resolve_agent_bind_addr({"ODS_AGENT_BIND": "::"}, system_name) == "::"
 
     def test_desktop_platforms_default_loopback(self, monkeypatch):
         monkeypatch.setattr(_mod, "_detect_docker_network_gateway", lambda network: "172.18.0.1")
@@ -84,22 +326,192 @@ class TestResolveAgentBindAddr:
         assert _resolve_agent_bind_addr({}, "Darwin") == "127.0.0.1"
 
     def test_linux_prefers_ods_network_gateway(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_running_under_wsl", lambda *_args, **_kwargs: False)
         monkeypatch.setattr(_mod, "_detect_docker_network_gateway", lambda network: "172.18.0.1")
         monkeypatch.setattr(_mod, "_detect_docker_bridge_gateway", lambda: "172.17.0.1")
 
         assert _resolve_agent_bind_addr({}, "Linux") == "172.18.0.1"
 
+    def test_wsl_uses_loopback_instead_of_unbindable_compose_gateway(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_running_under_wsl", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(
+            _mod,
+            "_detect_docker_network_gateway",
+            lambda _network: (_ for _ in ()).throw(
+                AssertionError("WSL must not select Docker Desktop's compose gateway")
+            ),
+        )
+
+        assert _resolve_agent_bind_addr({}, "Linux") == "127.0.0.1"
+
     def test_linux_falls_back_to_bridge_gateway(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_running_under_wsl", lambda *_args, **_kwargs: False)
         monkeypatch.setattr(_mod, "_detect_docker_network_gateway", lambda network: "")
         monkeypatch.setattr(_mod, "_detect_docker_bridge_gateway", lambda: "172.17.0.1")
 
         assert _resolve_agent_bind_addr({}, "Linux") == "172.17.0.1"
 
     def test_linux_falls_back_to_loopback(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_running_under_wsl", lambda *_args, **_kwargs: False)
         monkeypatch.setattr(_mod, "_detect_docker_network_gateway", lambda network: "")
         monkeypatch.setattr(_mod, "_detect_docker_bridge_gateway", lambda: "")
 
         assert _resolve_agent_bind_addr({}, "Linux") == "127.0.0.1"
+
+
+class TestMacosDirectBindBridgeCollision:
+
+    @pytest.mark.parametrize(
+        ("bind_addr", "gateway_addr"),
+        [
+            ("0.0.0.0", "192.168.106.1"),
+            ("::", "192.168.106.1"),
+            ("192.168.106.1", "192.168.106.1"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "label",
+        ["com.ods.llm-bridge", "com.ods.host-agent-bridge"],
+    )
+    def test_darwin_direct_bind_boots_out_requested_bridge(
+        self,
+        monkeypatch,
+        bind_addr,
+        gateway_addr,
+        label,
+    ):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(_mod.os, "getuid", lambda: 501, raising=False)
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        assert _disable_conflicting_macos_bridge(
+            {"ODS_MACOS_HOST_GATEWAY": gateway_addr},
+            bind_addr,
+            label,
+        ) is True
+        assert calls == [
+            (
+                ["launchctl", "bootout", f"gui/501/{label}"],
+                {
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": 10,
+                    "check": False,
+                },
+            ),
+        ]
+
+    def test_darwin_loopback_does_not_touch_launchctl(self, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Darwin")
+
+        def unexpected_run(*_args, **_kwargs):
+            raise AssertionError("launchctl must not run for loopback")
+
+        monkeypatch.setattr(_mod.subprocess, "run", unexpected_run)
+
+        assert _disable_conflicting_macos_bridge(
+            {"ODS_MACOS_HOST_GATEWAY": "192.168.106.1"},
+            "127.0.0.1",
+            "com.ods.llm-bridge",
+        ) is False
+
+    @pytest.mark.parametrize("system_name", ["Linux", "Windows"])
+    @pytest.mark.parametrize("bind_addr", ["0.0.0.0", "::", "192.168.106.1"])
+    def test_non_darwin_does_not_touch_launchctl(
+        self,
+        monkeypatch,
+        system_name,
+        bind_addr,
+    ):
+        monkeypatch.setattr(_mod.platform, "system", lambda: system_name)
+
+        def unexpected_run(*_args, **_kwargs):
+            raise AssertionError("launchctl must not run outside Darwin")
+
+        monkeypatch.setattr(_mod.subprocess, "run", unexpected_run)
+
+        assert _disable_conflicting_macos_bridge(
+            {"ODS_MACOS_HOST_GATEWAY": "192.168.106.1"},
+            bind_addr,
+            "com.ods.host-agent-bridge",
+        ) is False
+
+    def test_launchctl_nonzero_is_warning_and_nonfatal(self, monkeypatch, caplog):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(_mod.os, "getuid", lambda: 501, raising=False)
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "run",
+            lambda cmd, **kwargs: subprocess.CompletedProcess(
+                cmd,
+                3,
+                stdout="",
+                stderr="service not loaded",
+            ),
+        )
+
+        with caplog.at_level(logging.WARNING, logger="ods-host-agent"):
+            assert _disable_conflicting_macos_bridge(
+                {},
+                "0.0.0.0",
+                "com.ods.llm-bridge",
+            ) is False
+
+        assert "launchctl exit 3: service not loaded" in caplog.text
+        assert "continuing" in caplog.text
+
+    def test_launchctl_exception_is_warning_and_nonfatal(self, monkeypatch, caplog):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(_mod.os, "getuid", lambda: 501, raising=False)
+
+        def failed_run(*_args, **_kwargs):
+            raise OSError("launchctl unavailable")
+
+        monkeypatch.setattr(_mod.subprocess, "run", failed_run)
+
+        with caplog.at_level(logging.WARNING, logger="ods-host-agent"):
+            assert _disable_conflicting_macos_bridge(
+                {},
+                "::",
+                "com.ods.host-agent-bridge",
+            ) is False
+
+        assert "launchctl unavailable" in caplog.text
+        assert "continuing" in caplog.text
+
+    def test_host_agent_bridge_uses_normalized_bind_before_server(self, monkeypatch):
+        events = []
+        sentinel_server = object()
+
+        def fake_disable(env, bind_addr, label):
+            events.append(("bootout", env, bind_addr, label))
+            return True
+
+        def fake_server(address, handler):
+            events.append(("bind", address, handler))
+            return sentinel_server
+
+        monkeypatch.setattr(_mod, "_disable_conflicting_macos_bridge", fake_disable)
+        monkeypatch.setattr(_mod, "ThreadedHTTPServer", fake_server)
+        env = {
+            "ODS_AGENT_BIND": "::",
+            "ODS_MACOS_HOST_GATEWAY": "192.168.106.1",
+        }
+        bind_addr = _resolve_agent_bind_addr(env, "Darwin")
+
+        server = _mod._create_host_agent_server(env, bind_addr, 7710)
+
+        assert server is sentinel_server
+        assert events == [
+            ("bootout", env, "0.0.0.0", "com.ods.host-agent-bridge"),
+            ("bind", ("0.0.0.0", 7710), _mod.AgentHandler),
+        ]
 
 
 class TestResolveComposeFlags:
@@ -123,6 +535,7 @@ class TestResolveComposeFlags:
         git_bash = r"C:\Program Files\Git\bin\bash.exe"
         monkeypatch.setattr(_mod, "_find_usable_bash", lambda: git_bash)
         monkeypatch.setattr(_mod, "_ensure_windows_resolver_pyyaml", lambda python_cmd: None)
+        monkeypatch.setattr(_mod, "_windows_whisper_cuda_supported", lambda _env: True)
 
         calls = []
 
@@ -144,6 +557,103 @@ class TestResolveComposeFlags:
         assert env["ODS_PYTHON_CMD"] == (
             "/c/Users/odser/AppData/Local/Programs/Python/Python313/python.exe"
         )
+
+    @pytest.mark.parametrize(
+        ("env_text", "expected_mode"),
+        [
+            ("ODS_MODE=cloud\n", "cloud"),
+            ('ODS_MODE="hybrid"\n', "hybrid"),
+            ("GPU_BACKEND=apple\n", "local"),
+        ],
+    )
+    def test_cache_invalidation_reresolves_with_persisted_ods_mode(
+        self,
+        tmp_path,
+        monkeypatch,
+        env_text,
+        expected_mode,
+    ):
+        install_dir = tmp_path / "ods"
+        scripts_dir = install_dir / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (install_dir / ".env").write_text(env_text, encoding="utf-8")
+        cache_file = install_dir / ".compose-flags"
+        cache_file.write_text("-f stale-local-overlay.yml\n", encoding="utf-8")
+        (scripts_dir / "resolve-compose-stack.sh").write_text(
+            "#!/usr/bin/env bash\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "TIER", "1")
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "apple")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(_mod, "_find_usable_bash", lambda: "/bin/bash")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="-f docker-compose.base.yml\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        invalidate_compose_cache()
+        assert not cache_file.exists()
+        assert resolve_compose_flags() == ["-f", "docker-compose.base.yml"]
+
+        cmd = calls[0][0]
+        assert cmd[cmd.index("--ods-mode") + 1] == expected_mode
+        assert cmd[cmd.index("--gpu-count") + 1] == "1"
+
+    def test_windows_resolver_skips_whisper_overlay_for_cpu_fallback(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "ods"
+        scripts_dir = install_dir / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (install_dir / ".env").write_text(
+            "ODS_MODE=local\nGPU_BACKEND=nvidia\nWHISPER_ACCELERATION=cpu\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "resolve-compose-stack.sh").write_text(
+            "#!/usr/bin/env bash\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "TIER", "1")
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "nvidia")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "_find_usable_bash", lambda: r"C:\Program Files\Git\bin\bash.exe")
+        monkeypatch.setattr(_mod, "_ensure_windows_resolver_pyyaml", lambda _python: None)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="-f docker-compose.base.yml -f extensions/services/whisper/compose.yaml\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        assert resolve_compose_flags() == [
+            "-f", "docker-compose.base.yml",
+            "-f", "extensions/services/whisper/compose.yaml",
+        ]
+        cmd = calls[0][0]
+        assert cmd[cmd.index("--skip-gpu-overlays") + 1] == "whisper"
 
     def test_windows_installs_pyyaml_for_resolver_python(self, monkeypatch):
         monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
@@ -209,11 +719,24 @@ class TestResolveComposeFlags:
 
         assert [python_cmd, "-m", "pip", "install"] == calls[1][:4]
 
-    def test_windows_bash_discovery_skips_unusable_path_bash(self, monkeypatch):
+    def test_windows_bash_discovery_prefers_git_bash_before_path_wsl(self, monkeypatch):
         monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
-        monkeypatch.setattr(_mod.shutil, "which", lambda name: r"C:\Windows\System32\bash.exe")
+        monkeypatch.setattr(
+            _mod.shutil,
+            "which",
+            lambda name: (
+                r"C:\Program Files\Git\cmd\git.exe"
+                if name == "git"
+                else r"C:\Windows\System32\bash.exe"
+            ),
+        )
         monkeypatch.setattr(_mod, "_update_usable_bash", None)
         monkeypatch.setattr(_mod, "_usable_bash", None)
+        monkeypatch.setattr(
+            _mod.Path,
+            "exists",
+            lambda path: str(path) == r"C:\Program Files\Git\bin\bash.exe",
+        )
         calls = []
 
         def fake_run(cmd, **kwargs):
@@ -225,8 +748,7 @@ class TestResolveComposeFlags:
         monkeypatch.setattr(_mod.subprocess, "run", fake_run)
 
         assert _mod._find_update_bash() == r"C:\Program Files\Git\bin\bash.exe"
-        assert calls[0][0] == r"C:\Windows\System32\bash.exe"
-        assert calls[-1][0] == r"C:\Program Files\Git\bin\bash.exe"
+        assert [call[0] for call in calls] == [r"C:\Program Files\Git\bin\bash.exe"]
 
 
 # --- _split_nmcli_terse — parser for nmcli -t (terse) output ---
@@ -417,27 +939,60 @@ class TestToBashPath:
 
 class TestFindUsableBash:
 
-    def test_windows_skips_unusable_path_bash_and_uses_git_bash(self, monkeypatch):
-        bad_bash = r"C:\Windows\System32\bash.exe"
+    def test_windows_derives_bash_from_custom_git_install(self, monkeypatch):
+        git = r"D:\Tools\PortableGit\cmd\git.exe"
+        git_bash = r"D:\Tools\PortableGit\bin\bash.exe"
+
+        monkeypatch.setattr(_mod, "_usable_bash", None)
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(
+            _mod.shutil,
+            "which",
+            lambda name: git if name == "git" else None,
+        )
+        monkeypatch.setattr(
+            _mod.Path,
+            "exists",
+            lambda path: str(path) == git_bash,
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            assert cmd[0] == git_bash
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        assert _mod._find_usable_bash() == git_bash
+
+    def test_windows_prefers_git_bash_over_usable_wsl_launcher(self, monkeypatch):
+        wsl_bash = r"C:\Windows\System32\bash.exe"
         git_bash = r"C:\Program Files\Git\bin\bash.exe"
         seen = []
 
         monkeypatch.setattr(_mod, "_usable_bash", None)
         monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
-        monkeypatch.setattr(_mod.shutil, "which", lambda name: bad_bash if name == "bash" else None)
+        monkeypatch.setattr(
+            _mod.shutil,
+            "which",
+            lambda name: wsl_bash if name == "bash" else None,
+        )
 
         real_exists = _mod.Path.exists
 
         def fake_exists(path):
-            if str(path) in {bad_bash, git_bash}:
+            if str(path) in {wsl_bash, git_bash}:
                 return True
             return real_exists(path)
 
         def fake_run(cmd, *args, **kwargs):
             seen.append(cmd[0])
-            if cmd[0] == bad_bash:
-                return subprocess.CompletedProcess(cmd, 127, "", "WSL execvpe(/bin/bash) failed")
             if cmd[0] == git_bash:
+                assert "MINGW*|MSYS*" in cmd[2]
+                assert cmd[-1].startswith("/")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            if cmd[0] == wsl_bash:
+                # A WSL launcher can run Bash successfully, but it is not
+                # compatible with the /c/... paths used by this process.
                 return subprocess.CompletedProcess(cmd, 0, "ok", "")
             raise AssertionError(f"unexpected command: {cmd}")
 
@@ -445,7 +1000,33 @@ class TestFindUsableBash:
         monkeypatch.setattr(_mod.subprocess, "run", fake_run)
 
         assert _mod._find_usable_bash() == git_bash
-        assert seen[:2] == [bad_bash, git_bash]
+        assert seen == [git_bash]
+
+    def test_windows_rejects_wsl_when_git_bash_is_absent(self, monkeypatch):
+        wsl_bash = r"C:\Windows\System32\bash.exe"
+
+        monkeypatch.setattr(_mod, "_usable_bash", None)
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(
+            _mod.shutil,
+            "which",
+            lambda name: wsl_bash if name == "bash" else None,
+        )
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+        def fake_exists(path):
+            return str(path) == wsl_bash
+
+        def fake_run(cmd, *args, **kwargs):
+            assert cmd[0] == wsl_bash
+            assert "MINGW*|MSYS*" in cmd[2]
+            return subprocess.CompletedProcess(cmd, 64, "", "")
+
+        monkeypatch.setattr(_mod.Path, "exists", fake_exists)
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        assert _mod._find_usable_bash() is None
+        assert _mod._usable_bash is False
 
 
 class TestValidateCoreRecreateIds:
@@ -460,6 +1041,12 @@ class TestValidateCoreRecreateIds:
     def test_accepts_hermes_core_recreate_services(self, monkeypatch, service_id):
         monkeypatch.setattr(_mod, "CORE_SERVICE_IDS", {service_id})
         ok, error = validate_core_recreate_ids([service_id])
+        assert ok is True
+        assert error == ""
+
+    def test_accepts_model_router_core_recreate_service(self, monkeypatch):
+        monkeypatch.setattr(_mod, "CORE_SERVICE_IDS", {"model-router"})
+        ok, error = validate_core_recreate_ids(["model-router"])
         assert ok is True
         assert error == ""
 
@@ -491,7 +1078,9 @@ class TestResolveComposeFlagsCache:
 class TestComposeCacheInvalidationWire:
     """End-to-end HTTP test: dashboard-api client talks to the real host-agent handler."""
 
-    def test_client_posts_to_host_agent_and_unlinks_cache(self, tmp_path, monkeypatch):
+    def test_client_posts_to_host_agent_and_unlinks_cache(
+        self, tmp_path, monkeypatch, host_agent_wire_client,
+    ):
         import threading
         from http.server import HTTPServer
 
@@ -510,8 +1099,7 @@ class TestComposeCacheInvalidationWire:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setattr(ext_router, "AGENT_URL", f"http://127.0.0.1:{port}")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wire-test-secret")
+            host_agent_wire_client(port)
 
             # Correct key → cache file is unlinked, helper returns without raising.
             ext_router._call_agent_invalidate_compose_cache()
@@ -520,13 +1108,159 @@ class TestComposeCacheInvalidationWire:
             # Wrong key → handler rejects with 403, helper logs and returns; cache
             # stays put. Proves the Authorization: Bearer <key> header is checked.
             cache_file.write_text("stale-again", encoding="utf-8")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wrong-secret")
+            host_agent_wire_client(port, key="wrong-secret")
             ext_router._call_agent_invalidate_compose_cache()
             assert cache_file.exists()
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+class TestSetupStateWire:
+    """Dashboard setup state crosses the authenticated host-agent boundary."""
+
+    def test_unwritable_container_mount_does_not_block_setup(
+        self,
+        tmp_path,
+        monkeypatch,
+        host_agent_wire_client,
+        test_client,
+    ):
+        from http.server import HTTPServer
+
+        from routers import setup as setup_router
+
+        host_data = tmp_path / "host-data"
+        blocked_mount = tmp_path / "container-data"
+        blocked_mount.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setattr(
+            setup_router,
+            "SETUP_CONFIG_DIR",
+            blocked_mount / "config",
+            raising=False,
+        )
+        monkeypatch.setattr(_mod, "DATA_DIR", host_data)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host_agent_wire_client(port, key="wrong-secret")
+            denied = test_client.post(
+                "/api/setup/persona",
+                json={"persona": "coding"},
+                headers=test_client.auth_headers,
+            )
+            assert denied.status_code == 403
+            assert not (host_data / "config" / "persona.json").exists()
+
+            host_agent_wire_client(port)
+            persona = test_client.post(
+                "/api/setup/persona",
+                json={"persona": "coding"},
+                headers=test_client.auth_headers,
+            )
+            assert persona.status_code == 200
+
+            status_response = test_client.get(
+                "/api/setup/status",
+                headers=test_client.auth_headers,
+            )
+            assert status_response.status_code == 200
+            assert status_response.json()["persona"] == "coding"
+            assert status_response.json()["step"] == 2
+
+            complete = test_client.post(
+                "/api/setup/complete",
+                headers=test_client.auth_headers,
+            )
+            assert complete.status_code == 200
+            assert test_client.post(
+                "/api/setup/complete",
+                headers=test_client.auth_headers,
+            ).status_code == 200
+
+            state_dir = host_data / "config"
+            persona_file = state_dir / "persona.json"
+            complete_file = state_dir / "setup-complete.json"
+            assert persona_file.is_file()
+            assert complete_file.is_file()
+            assert not (state_dir / "setup-progress.json").exists()
+            assert json.loads(persona_file.read_text(encoding="utf-8"))["persona"] == "coding"
+            if os.name != "nt":
+                assert stat.S_IMODE(persona_file.stat().st_mode) == 0o600
+                assert stat.S_IMODE(complete_file.stat().st_mode) == 0o600
+
+            final_status = test_client.get(
+                "/api/setup/status",
+                headers=test_client.auth_headers,
+            )
+            assert final_status.status_code == 200
+            assert final_status.json()["first_run"] is False
+        finally:
+            # Release httpx's HTTP/1.1 keep-alive connection before stopping
+            # the single-threaded test server.
+            host_agent_wire_client(port)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+class TestSetupStateTransactions:
+    def test_persona_write_rolls_back_both_files_on_partial_failure(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        state_dir = tmp_path / "config"
+        state_dir.mkdir()
+        persona_path = state_dir / "persona.json"
+        progress_path = state_dir / "setup-progress.json"
+        persona_path.write_text('{"persona":"general"}\n', encoding="utf-8")
+        progress_path.write_text('{"step":1}\n', encoding="utf-8")
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+
+        real_atomic_write = _mod._atomic_write_text
+        failed_once = False
+
+        def flaky_atomic_write(path, text, *args, **kwargs):
+            nonlocal failed_once
+            if path == progress_path and not failed_once:
+                failed_once = True
+                raise RuntimeError("simulated progress write failure")
+            return real_atomic_write(path, text, *args, **kwargs)
+
+        monkeypatch.setattr(_mod, "_atomic_write_text", flaky_atomic_write)
+        payload = {
+            "persona": "coding",
+            "name": "Coding Assistant",
+            "system_prompt": "Help with code.",
+            "icon": "code",
+            "selected_at": "2026-08-25T00:00:00+00:00",
+        }
+
+        with pytest.raises(RuntimeError, match="simulated progress write failure"):
+            _mod._write_setup_persona(payload)
+
+        assert persona_path.read_text(encoding="utf-8") == '{"persona":"general"}\n'
+        assert progress_path.read_text(encoding="utf-8") == '{"step":1}\n'
+
+    def test_state_reader_refuses_symlinked_marker(self, tmp_path, monkeypatch):
+        if not can_create_symlinks(tmp_path):
+            pytest.skip("symlinks are unavailable")
+
+        state_dir = tmp_path / "config"
+        state_dir.mkdir(exist_ok=True)
+        target = tmp_path / "outside-marker.json"
+        target.write_text("{}", encoding="utf-8")
+        (state_dir / "setup-complete.json").symlink_to(target)
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+
+        with pytest.raises(RuntimeError, match="Refusing symlinked setup state"):
+            _mod._setup_state_payload()
 
 
 class TestUpdateWire:
@@ -734,12 +1468,102 @@ class TestUpdateWire:
             server.server_close()
             thread.join(timeout=2)
 
+    def test_backup_rejects_path_traversal_backup_id(self, tmp_path, monkeypatch):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+
+        install_dir = tmp_path / "ods"
+        install_dir.mkdir()
+
+        calls = []
+
+        def spy_run(action, *args, timeout):
+            calls.append((action, args))
+            return subprocess.CompletedProcess(["ods-update", action, *args], 0, "", "")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+        monkeypatch.setattr(_mod, "_run_update_script", spy_run)
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/update/backup",
+                data=json.dumps({"backup_id": "../../../../tmp/exfil"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer wire-test-secret",
+                },
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as excinfo:
+                urllib.request.urlopen(req, timeout=2)
+
+            assert excinfo.value.code == 400
+            # The traversal id must be rejected before it ever reaches the
+            # update script that would copy .env into the escaped directory.
+            assert calls == []
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_backup_accepts_plain_backup_id(self, tmp_path, monkeypatch):
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+
+        install_dir = tmp_path / "ods"
+        install_dir.mkdir()
+
+        calls = []
+
+        def spy_run(action, *args, timeout):
+            calls.append((action, args))
+            return subprocess.CompletedProcess(
+                ["ods-update", action, *args], 0, "backed up\n", ""
+            )
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+        monkeypatch.setattr(_mod, "_run_update_script", spy_run)
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/update/backup",
+                data=json.dumps({"backup_id": "dashboard-20260715-143022"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer wire-test-secret",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            assert resp.status == 200
+            assert data["success"] is True
+            assert calls == [("backup", ("dashboard-20260715-143022",))]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 class TestComposeToggleWire:
     """End-to-end HTTP test for built-in compose toggles via the host agent."""
 
     def test_client_posts_to_host_agent_and_renames_builtin_compose(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, monkeypatch, host_agent_wire_client,
     ):
         import threading
         from http.server import HTTPServer
@@ -766,8 +1590,7 @@ class TestComposeToggleWire:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setattr(ext_router, "AGENT_URL", f"http://127.0.0.1:{port}")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wire-test-secret")
+            host_agent_wire_client(port)
 
             assert ext_router._call_agent_compose_rename("activate", "fakesvc") is True
             assert (ext_dir / "compose.yaml").exists()
@@ -777,7 +1600,7 @@ class TestComposeToggleWire:
             assert (ext_dir / "compose.yaml.disabled").exists()
             assert not (ext_dir / "compose.yaml").exists()
 
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wrong-secret")
+            host_agent_wire_client(port, key="wrong-secret")
             assert ext_router._call_agent_compose_rename("activate", "fakesvc") is False
             assert (ext_dir / "compose.yaml.disabled").exists()
         finally:
@@ -801,7 +1624,9 @@ class TestSyncExtensionConfigWire:
         (cfg / "entrypoint.sh").write_text("#!/bin/sh\necho run\n", encoding="utf-8")
         return ext
 
-    def test_client_posts_and_host_agent_copies_config(self, tmp_path, monkeypatch):
+    def test_client_posts_and_host_agent_copies_config(
+        self, tmp_path, monkeypatch, host_agent_wire_client,
+    ):
         import threading
         from http.server import HTTPServer
 
@@ -823,8 +1648,7 @@ class TestSyncExtensionConfigWire:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setattr(ext_router, "AGENT_URL", f"http://127.0.0.1:{port}")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wire-test-secret")
+            host_agent_wire_client(port)
 
             assert ext_router._call_agent_sync_config("fakesvc") is True
 
@@ -840,7 +1664,9 @@ class TestSyncExtensionConfigWire:
             server.server_close()
             thread.join(timeout=2)
 
-    def test_noop_when_extension_has_no_config_subdir(self, tmp_path, monkeypatch):
+    def test_noop_when_extension_has_no_config_subdir(
+        self, tmp_path, monkeypatch, host_agent_wire_client,
+    ):
         import threading
         from http.server import HTTPServer
 
@@ -862,8 +1688,7 @@ class TestSyncExtensionConfigWire:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setattr(ext_router, "AGENT_URL", f"http://127.0.0.1:{port}")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wire-test-secret")
+            host_agent_wire_client(port)
 
             # No config/ → server returns 200 with empty synced list, helper True.
             assert ext_router._call_agent_sync_config("noconfig") is True
@@ -874,7 +1699,9 @@ class TestSyncExtensionConfigWire:
             server.server_close()
             thread.join(timeout=2)
 
-    def test_rejects_wrong_auth(self, tmp_path, monkeypatch):
+    def test_rejects_wrong_auth(
+        self, tmp_path, monkeypatch, host_agent_wire_client,
+    ):
         import threading
         from http.server import HTTPServer
 
@@ -896,8 +1723,7 @@ class TestSyncExtensionConfigWire:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setattr(ext_router, "AGENT_URL", f"http://127.0.0.1:{port}")
-            monkeypatch.setattr(ext_router, "ODS_AGENT_KEY", "wrong-secret")
+            host_agent_wire_client(port, key="wrong-secret")
 
             assert ext_router._call_agent_sync_config("fakesvc") is False
             # Nothing copied — auth was rejected before any work.
@@ -908,7 +1734,7 @@ class TestSyncExtensionConfigWire:
             thread.join(timeout=2)
 
     @staticmethod
-    def _post(port, sid, *, key="wire-test-secret"):
+    def _post(port, sid, *, key="wire-test-secret", preserve_existing=False):
         """Direct HTTP POST to /v1/extension/sync_config so callers can
         assert on the raw status code (the dashboard-api helper masks
         4xx as a generic False, which is too coarse for these tests)."""
@@ -918,7 +1744,10 @@ class TestSyncExtensionConfigWire:
         url = f"http://127.0.0.1:{port}/v1/extension/sync_config"
         req = urllib.request.Request(
             url,
-            data=_json.dumps({"service_id": sid}).encode(),
+            data=_json.dumps({
+                "service_id": sid,
+                "preserve_existing": preserve_existing,
+            }).encode(),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {key}",
@@ -934,6 +1763,80 @@ class TestSyncExtensionConfigWire:
             except ValueError:
                 body = {}
             return exc.code, body
+
+    def test_preserve_existing_only_adds_missing_config(
+        self, tmp_path, monkeypatch,
+    ):
+        import threading
+        from http.server import HTTPServer
+
+        install_dir = tmp_path / "install"
+        user_root = install_dir / "data" / "user-extensions"
+        install_dir.mkdir()
+        user_root.mkdir(parents=True)
+        self._make_extension(user_root, "fakesvc")
+        source = user_root / "fakesvc" / "config" / "fakesvc"
+        (source / "new.yaml").write_text("new: default\n", encoding="utf-8")
+        target = install_dir / "config" / "fakesvc"
+        target.mkdir(parents=True)
+        (target / "settings.yaml").write_text("server: customized\n", encoding="utf-8")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "USER_EXTENSIONS_DIR", user_root)
+        monkeypatch.setattr(_mod, "EXTENSIONS_DIR", tmp_path / "builtin-empty")
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _body = self._post(port, "fakesvc", preserve_existing=True)
+            assert status == 200
+            assert _body.get("preserve_existing") is True
+            assert (target / "settings.yaml").read_text(encoding="utf-8") == "server: customized\n"
+            assert (target / "new.yaml").read_text(encoding="utf-8") == "new: default\n"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_rejects_existing_symlink_in_config_target(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name == "nt" and not can_create_symlinks(tmp_path):
+            pytest.skip("Windows symlink creation requires Developer Mode or administrator privileges")
+        import threading
+        from http.server import HTTPServer
+
+        install_dir = tmp_path / "install"
+        user_root = install_dir / "data" / "user-extensions"
+        install_dir.mkdir()
+        user_root.mkdir(parents=True)
+        self._make_extension(user_root, "fakesvc")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = install_dir / "config" / "fakesvc"
+        target.mkdir(parents=True)
+        (target / "linked").symlink_to(outside, target_is_directory=True)
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "USER_EXTENSIONS_DIR", user_root)
+        monkeypatch.setattr(_mod, "EXTENSIONS_DIR", tmp_path / "builtin-empty")
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, body = self._post(port, "fakesvc", preserve_existing=True)
+            assert status == 400
+            assert "target symlink" in body.get("error", "")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_rejects_symlink_in_config_tree(self, tmp_path, monkeypatch):
         """Symlinks (file or directory, top-level or nested) must be rejected
@@ -1252,6 +2155,10 @@ class TestInstallHookEnvAllowlist:
         import inspect
         return inspect.getsource(_mod.AgentHandler._handle_install)
 
+    def _generic_hook_source(self):
+        import inspect
+        return inspect.getsource(_mod.AgentHandler._execute_hook)
+
     def test_setup_hook_subprocess_run_passes_env_kwarg(self):
         src = self._hook_helper_source()
         assert "env=hook_env" in src, (
@@ -1277,6 +2184,14 @@ class TestInstallHookEnvAllowlist:
             assert f'"{key}"' in src, (
                 f"setup_hook env allowlist missing required key {key}"
             )
+
+    def test_setup_hook_preserves_rootless_docker_routing(self):
+        for src in (self._hook_helper_source(), self._generic_hook_source()):
+            for key in ("DOCKER_HOST", "XDG_RUNTIME_DIR"):
+                assert f'"{key}"' in src, (
+                    f"extension hooks must preserve {key} so rootless Docker "
+                    "operations address the same daemon as the host agent"
+                )
 
     def test_setup_hook_uses_resolve_hook_with_post_install(self):
         src = self._hook_helper_source()
@@ -1433,6 +2348,1423 @@ class _FakeHandler:
     def parse_response(self):
         # json_response writes the JSON body via wfile.write()
         return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+class TestPixelOperationsStatus:
+    @pytest.fixture(autouse=True)
+    def _auth(self, monkeypatch):
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+
+    def test_projects_exact_manager_receipt_and_fixed_approval_command(
+        self, monkeypatch
+    ):
+        job_id = "ops-1788127319657-f3262c99a419"
+        plan_hash = "e" * 64
+
+        class TrustedApproval:
+            def lstat(self):
+                return types.SimpleNamespace(
+                    st_mode=_mod.stat_mod.S_IFREG | 0o755,
+                    st_nlink=1,
+                    st_uid=1000,
+                    st_size=4096,
+                )
+
+            def __str__(self):
+                return "/opt/ods/bin/ods-pixel-approve"
+
+        class TrustedInstall:
+            def __truediv__(self, item):
+                return self if item == "bin" else TrustedApproval()
+
+        class TrustedHelper:
+            def lstat(self):
+                return types.SimpleNamespace(
+                    st_mode=_mod.stat_mod.S_IFREG | 0o755,
+                    st_nlink=1,
+                    st_uid=0,
+                    st_size=4096,
+                )
+
+            def __str__(self):
+                return "/usr/local/libexec/ods-pixel-extension-manager.py"
+
+        projection = {
+            "schemaVersion": 1,
+            "kind": "ods-pixel-operations-status",
+            "jobId": job_id,
+            "planHash": plan_hash,
+            "status": "awaiting-approval",
+            "riskTier": "managed",
+            "approvalRequired": True,
+            "updatedAt": "2026-08-30T22:01:59Z",
+        }
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(projection).encode("utf-8"),
+                stderr=b"",
+            )
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", TrustedInstall())
+        monkeypatch.setattr(_mod, "PIXEL_OPS_STATUS_HELPER", TrustedHelper())
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(_mod.os, "getuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(_mod.subprocess, "run", run)
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._handle_pixel_ops_status(
+            handler,
+            {"job_id": [job_id], "plan_hash": [plan_hash]},
+        )
+
+        assert handler.response_code == 200
+        body = handler.parse_response()
+        assert body == {
+            **projection,
+            "approvalCommand": f"/opt/ods/bin/ods-pixel-approve {job_id} {plan_hash} --confirm",
+        }
+        assert calls[0][0] == [
+            "/usr/bin/python3",
+            "/usr/local/libexec/ods-pixel-extension-manager.py",
+            "status",
+            "/run/ods-pixel-manager/extension-manager.sock",
+            job_id,
+            plan_hash,
+        ]
+        assert calls[0][1]["cwd"] == "/"
+        assert calls[0][1]["env"] == {
+            "PATH": "/usr/bin:/bin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            {"job_id": ["../../shadow"], "plan_hash": ["e" * 64]},
+            {
+                "job_id": ["ops-1788127319657-f3262c99a419"],
+                "plan_hash": ["e" * 64],
+                "path": ["/etc/shadow"],
+            },
+        ],
+    )
+    def test_rejects_unbounded_status_queries(self, query):
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_pixel_ops_status(handler, query)
+        assert handler.response_code == 400
+
+
+class TestRemoteProviderLifecycle:
+    """Direct host-agent tests for remote-provider lifecycle planning/apply."""
+
+    @pytest.fixture(autouse=True)
+    def _auth(self, monkeypatch):
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX secret modes")
+    def test_repairs_legacy_provider_secret_modes_without_widening_peer_token(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        secret_dir = tmp_path / "remote-provider" / "secrets"
+        secret_dir.mkdir(parents=True)
+        provider = secret_dir / "provider-api-key"
+        peer = secret_dir / "peer-token"
+        provider.write_text("provider-secret\n", encoding="utf-8")
+        peer.write_text("peer-secret\n", encoding="utf-8")
+        provider.chmod(0o600)
+        peer.chmod(0o600)
+
+        repaired = _mod._repair_remote_provider_secret_permissions()
+
+        assert repaired == ["REMOTE_LLM_API_KEY"]
+        assert stat.S_IMODE(provider.stat().st_mode) == 0o640
+        assert stat.S_IMODE(peer.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX secret modes")
+    def test_secret_writer_keeps_peer_token_owner_only(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(_mod, "_remote_provider_secret_owner", lambda: (None, None))
+
+        _mod._write_remote_provider_secret("REMOTE_LLM_API_KEY", "provider-secret")
+        _mod._write_remote_provider_secret("REMOTE_ODS_PEER_TOKEN", "peer-secret")
+
+        secret_dir = tmp_path / "remote-provider" / "secrets"
+        assert stat.S_IMODE((secret_dir / "provider-api-key").stat().st_mode) == 0o640
+        assert stat.S_IMODE((secret_dir / "peer-token").stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX secret modes")
+    def test_secret_permission_repair_refuses_symlinks(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        if not can_create_symlinks(tmp_path):
+            pytest.skip("symlinks unavailable")
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        secret_dir = tmp_path / "remote-provider" / "secrets"
+        secret_dir.mkdir(parents=True)
+        target = tmp_path / "outside-secret"
+        target.write_text("outside\n", encoding="utf-8")
+        target.chmod(0o600)
+        (secret_dir / "provider-api-key").symlink_to(target)
+
+        assert _mod._repair_remote_provider_secret_permissions() == []
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX secret ownership")
+    def test_root_secret_owner_uses_provider_group_without_container_ownership(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(_mod.os, "geteuid", lambda: 0)
+
+        assert _mod._remote_provider_secret_owner() == (
+            0,
+            _mod._REMOTE_PROVIDER_EGRESS_GID,
+        )
+
+    def _configure_payload(self):
+        return {
+            "action": "configure",
+            "provider": {
+                "transport": "direct",
+                "baseUrl": "https://gpu.example.test",
+                "model": "qwen/remote:latest",
+            },
+            "secrets": {"apiKey": "unit-test-provider-token"},
+        }
+
+    def _ssh_configure_payload(self):
+        return {
+            "action": "configure",
+            "provider": {
+                "transport": "ssh",
+                "baseUrl": "http://127.0.0.1:8000/v1",
+                "model": "qwen/remote:latest",
+            },
+            "ssh": {
+                "host": "gpu.example.test",
+                "user": "ods",
+                "port": "22",
+                "inferenceHost": "127.0.0.1",
+                "inferencePort": "8000",
+            },
+            "secrets": {
+                "apiKey": "unit-test-provider-token",
+                "sshPrivateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nunit-test-key\n-----END OPENSSH PRIVATE KEY-----",
+                "sshKnownHosts": "gpu.example.test ssh-ed25519 AAAATEST",
+            },
+        }
+
+    def _patch_successful_probe(self, monkeypatch):
+        probes = []
+
+        def fake_probe(route, *, provider_secret):
+            probes.append((route, provider_secret))
+            return {
+                "ok": True,
+                "status": 200,
+                "endpoint": "/v1/models",
+                "contentType": "application/json",
+                "modelCount": 1,
+                "resolution": {"ok": True, "addressCount": 1},
+            }
+
+        monkeypatch.setattr(_mod, "_probe_remote_provider_direct", fake_probe)
+        monkeypatch.setattr(
+            _mod,
+            "_iso_now",
+            lambda: "2026-07-26T00:00:00+00:00",
+        )
+        return probes
+
+    def _egress_probe_response(self):
+        return {
+            "schema": "ods.remote-provider-egress-probe.v1",
+            "ok": True,
+            "transport": "ssh",
+            "probe": {
+                "schema": "ods.remote-provider-probe-receipt.v1",
+                "ok": True,
+                "verifiedAt": "2026-07-26T00:00:00+00:00",
+                "endpoint": "/v1/models",
+                "httpStatus": 200,
+                "contentType": "application/json",
+                "modelCount": 1,
+                "resolution": {
+                    "ok": True,
+                    "addressCount": 0,
+                    "raw": "127.0.0.1",
+                },
+                "value": "unit-test-provider-token",
+            },
+            "tunnel": {
+                "ok": True,
+                "ready": True,
+                "status": "running",
+                "reason": "ready",
+                "secretValue": "unit-test-ssh-key",
+            },
+        }
+
+    def test_plans_redacted_lifecycle_operation(self):
+        payload = {
+            "action": "test",
+            "provider": {
+                "transport": "direct",
+                "baseUrl": "https://gpu.example.test",
+                "model": "qwen/remote:latest",
+            },
+            "secrets": {"apiKey": "unit-test-provider-token"},
+        }
+        handler = _FakeHandler(json.dumps(payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_plan(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        assert handler.response_code == 200
+        assert body["action"] == "test"
+        assert body["route"]["provider"]["baseUrl"] == "https://gpu.example.test/v1"
+        assert body["writes"]["routingState"] is False
+        assert "REMOTE_LLM_API_KEY" in body["secretRefs"]
+        assert "unit-test-provider-token" not in dumped
+
+    def test_rejects_invalid_lifecycle_payload(self):
+        payload = {
+            "action": "configure",
+            "provider": {
+                "transport": "direct",
+                "baseUrl": "https://127.0.0.1:8000/v1",
+                "model": "qwen/remote:latest",
+            },
+            "secrets": {"apiKey": "unit-test-provider-token"},
+        }
+        handler = _FakeHandler(json.dumps(payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_plan(handler)
+
+        body = handler.parse_response()
+        assert handler.response_code == 400
+        assert "loopback" in body["error"]
+
+    def test_requires_auth(self):
+        handler = _FakeHandler(
+            json.dumps({"action": "disable"}).encode("utf-8"),
+            headers={"Authorization": "Bearer wrong-key"},
+        )
+
+        _mod.AgentHandler._handle_remote_provider_plan(handler)
+
+        assert handler.response_code == 403
+
+    def test_apply_configure_writes_route_state_and_secret(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        probes = self._patch_successful_probe(monkeypatch)
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {
+                "active": True,
+                "proven": True,
+                "publicModel": "ods/current",
+                "model": route["provider"]["model"],
+                "pixel": "reconciled",
+            },
+        )
+        payload = self._configure_payload()
+        handler = _FakeHandler(json.dumps(payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        state_path = tmp_path / "remote-provider" / "routing-state.json"
+        secret_path = tmp_path / "remote-provider" / "secrets" / "provider-api-key"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert handler.response_code == 200
+        assert body["applied"] is True
+        assert body["staged"] is False
+        assert body["mutated"] is True
+        assert body["rollback"] == {"attempted": False, "ok": None}
+        assert body["probe"]["schema"] == "ods.remote-provider-probe-receipt.v1"
+        assert body["probe"]["verifiedAt"] == "2026-07-26T00:00:00+00:00"
+        assert state["schema"] == "ods.remote-routing-state.v1"
+        assert state["enabled"] is True
+        assert state["provider"]["baseUrl"] == "https://gpu.example.test/v1"
+        assert state["projection"]["egressBaseUrl"] == "http://remote-provider-egress:8091/v1"
+        assert state["status"] == {
+            "proven": True,
+            "reason": "provider-handshake-ok",
+            "lastProbe": body["probe"],
+        }
+        assert probes[0][0]["provider"]["baseUrl"] == "https://gpu.example.test/v1"
+        assert probes[0][1] == "unit-test-provider-token"
+        assert secret_path.read_text(encoding="utf-8") == "unit-test-provider-token\n"
+        if os.name != "nt":
+            assert stat.S_IMODE(secret_path.stat().st_mode) == 0o640
+        assert "unit-test-provider-token" not in dumped
+
+    def test_route_state_preserves_ssh_metadata_without_secret_values(self):
+        payload = self._ssh_configure_payload()
+
+        plan = _mod._plan_remote_provider_lifecycle_operation(payload)
+        state = _mod._remote_provider_route_state_from_plan(plan)
+
+        dumped = json.dumps(state, sort_keys=True)
+        assert state["enabled"] is True
+        assert state["provider"]["transport"] == "ssh"
+        assert state["ssh"]["host"] == "gpu.example.test"
+        assert state["ssh"]["inferencePort"] == 8000
+        assert state["status"] == {
+            "proven": False,
+            "reason": "pending-ssh-tunnel-proof",
+        }
+        assert "unit-test-provider-token" not in dumped
+        assert "unit-test-key" not in dumped
+        assert "AAAATEST" not in dumped
+
+    def test_apply_ssh_configure_stages_route_and_secret_custody_without_host_probe(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+
+        def fail_if_called(_route, *, provider_secret):
+            raise AssertionError("SSH configure must not use the host-side direct probe")
+
+        monkeypatch.setattr(_mod, "_probe_remote_provider_direct", fail_if_called)
+        handler = _FakeHandler(json.dumps(self._ssh_configure_payload()).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        root = tmp_path / "remote-provider"
+        state_path = root / "routing-state.json"
+        secret_dir = root / "secrets"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert handler.response_code == 200
+        assert body["applied"] is False
+        assert body["staged"] is True
+        assert body["mutated"] is True
+        assert body["proof"] == {
+            "required": True,
+            "status": "pending",
+            "reason": "pending-ssh-tunnel-proof",
+            "boundary": "remote-provider-egress",
+        }
+        assert "probe" not in body
+        assert state["enabled"] is True
+        assert state["provider"]["transport"] == "ssh"
+        assert state["ssh"]["host"] == "gpu.example.test"
+        assert state["status"] == {
+            "proven": False,
+            "reason": "pending-ssh-tunnel-proof",
+        }
+        assert (secret_dir / "provider-api-key").read_text(encoding="utf-8") == (
+            "unit-test-provider-token\n"
+        )
+        assert (secret_dir / "ssh-identity").read_text(encoding="utf-8") == (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nunit-test-key\n-----END OPENSSH PRIVATE KEY-----\n"
+        )
+        assert (secret_dir / "known_hosts").read_text(encoding="utf-8") == (
+            "gpu.example.test ssh-ed25519 AAAATEST\n"
+        )
+        if os.name != "nt":
+            for filename in ("provider-api-key", "ssh-identity", "known_hosts"):
+                assert stat.S_IMODE((secret_dir / filename).stat().st_mode) == 0o640
+        assert "unit-test-provider-token" not in dumped
+        assert "unit-test-key" not in dumped
+        assert "AAAATEST" not in dumped
+
+    def test_ssh_supervisor_status_uses_route_state_and_secret_custody(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        root = tmp_path / "remote-provider"
+        secret_dir = root / "secrets"
+        secret_dir.mkdir(parents=True)
+        (secret_dir / "ssh-identity").write_text("unit-test-key\n", encoding="utf-8")
+        (secret_dir / "known_hosts").write_text(
+            "gpu.example.test ssh-ed25519 AAAATEST\n",
+            encoding="utf-8",
+        )
+        payload = self._ssh_configure_payload()
+        plan = _mod._plan_remote_provider_lifecycle_operation(payload)
+        state = _mod._remote_provider_route_state_from_plan(plan)
+        (root / "routing-state.json").write_text(json.dumps(state), encoding="utf-8")
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {
+                "active": True,
+                "proven": True,
+                "publicModel": "ods/current",
+                "model": route["provider"]["model"],
+                "pixel": "reconciled",
+            },
+        )
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._handle_remote_provider_ssh_supervisor_status(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        assert handler.response_code == 200
+        assert body["schema"] == "ods.remote-provider-ssh-supervisor-plan.v1"
+        assert body["status"] == "planned"
+        assert body["ready"] is False
+        assert body["readyToStart"] is True
+        assert body["tunnelBaseUrl"] == "http://remote-provider-ssh-tunnel:18091/v1"
+        assert body["secrets"]["sshIdentity"]["configured"] is True
+        assert body["secrets"]["sshKnownHosts"]["configured"] is True
+        assert body["tunnels"][0]["argv"][0] == "ssh"
+        assert "unit-test-provider-token" not in dumped
+        assert "unit-test-key" not in dumped
+        assert "AAAATEST" not in dumped
+
+    def test_records_egress_probe_as_route_proof(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        root = tmp_path / "remote-provider"
+        root.mkdir(parents=True)
+        payload = self._ssh_configure_payload()
+        plan = _mod._plan_remote_provider_lifecycle_operation(payload)
+        state = _mod._remote_provider_route_state_from_plan(plan)
+        (root / "routing-state.json").write_text(json.dumps(state), encoding="utf-8")
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {
+                "active": True,
+                "proven": True,
+                "publicModel": "ods/current",
+                "model": route["provider"]["model"],
+                "routeFingerprint": _mod._remote_provider_route_fingerprint(route),
+                "pixel": "reconciled",
+            },
+        )
+        handler = _FakeHandler(
+            json.dumps(self._egress_probe_response()).encode("utf-8")
+        )
+
+        _mod.AgentHandler._handle_remote_provider_proof(handler)
+
+        body = handler.parse_response()
+        recorded_state = json.loads(
+            (root / "routing-state.json").read_text(encoding="utf-8")
+        )
+        dumped = json.dumps({"body": body, "state": recorded_state}, sort_keys=True)
+        expected_status = {
+            "proven": True,
+            "reason": "provider-handshake-ok",
+            "lastProbe": {
+                "schema": "ods.remote-provider-probe-receipt.v1",
+                "ok": True,
+                "verifiedAt": "2026-07-26T00:00:00+00:00",
+                "endpoint": "/v1/models",
+                "httpStatus": 200,
+                "contentType": "application/json",
+                "modelCount": 1,
+                "resolution": {"ok": True, "addressCount": 0},
+            },
+        }
+        assert handler.response_code == 200
+        assert body == {
+            "schema": "ods.remote-provider-proof-record.v1",
+            "recorded": True,
+            "status": expected_status,
+            "activation": {
+                "active": True,
+                "proven": True,
+                "publicModel": "ods/current",
+                "model": "qwen/remote:latest",
+                "routeFingerprint": _mod._remote_provider_route_fingerprint(state),
+                "pixel": "reconciled",
+            },
+        }
+        assert recorded_state["provider"]["transport"] == "ssh"
+        assert recorded_state["ssh"]["host"] == "gpu.example.test"
+        assert recorded_state["status"] == expected_status
+        assert "unit-test-provider-token" not in dumped
+        assert "unit-test-ssh-key" not in dumped
+        assert '"raw"' not in dumped
+
+    def test_rejects_failed_egress_probe_without_overwriting_route_proof(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        root = tmp_path / "remote-provider"
+        root.mkdir(parents=True)
+        payload = self._ssh_configure_payload()
+        plan = _mod._plan_remote_provider_lifecycle_operation(payload)
+        state = _mod._remote_provider_route_state_from_plan(plan)
+        (root / "routing-state.json").write_text(json.dumps(state), encoding="utf-8")
+        proof_payload = self._egress_probe_response()
+        proof_payload["probe"]["ok"] = False
+        proof_payload["probe"]["value"] = "unit-test-provider-token"
+        handler = _FakeHandler(json.dumps(proof_payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_proof(handler)
+
+        body = handler.parse_response()
+        recorded_state = json.loads(
+            (root / "routing-state.json").read_text(encoding="utf-8")
+        )
+        dumped = json.dumps({"body": body, "state": recorded_state}, sort_keys=True)
+        assert handler.response_code == 400
+        assert body["error"] == "probe receipt must be successful"
+        assert recorded_state["status"] == {
+            "proven": False,
+            "reason": "pending-ssh-tunnel-proof",
+        }
+        assert "unit-test-provider-token" not in dumped
+
+    def test_rejects_mismatched_egress_probe_transport(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        root = tmp_path / "remote-provider"
+        root.mkdir(parents=True)
+        payload = self._ssh_configure_payload()
+        plan = _mod._plan_remote_provider_lifecycle_operation(payload)
+        state = _mod._remote_provider_route_state_from_plan(plan)
+        (root / "routing-state.json").write_text(json.dumps(state), encoding="utf-8")
+        proof_payload = self._egress_probe_response()
+        proof_payload["transport"] = "direct"
+        handler = _FakeHandler(json.dumps(proof_payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_proof(handler)
+
+        body = handler.parse_response()
+        recorded_state = json.loads(
+            (root / "routing-state.json").read_text(encoding="utf-8")
+        )
+        assert handler.response_code == 409
+        assert body["error"] == "remote-provider proof transport does not match active route"
+        assert recorded_state["status"] == {
+            "proven": False,
+            "reason": "pending-ssh-tunnel-proof",
+        }
+
+    def test_apply_test_does_not_write_state(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        probes = self._patch_successful_probe(monkeypatch)
+        payload = self._configure_payload()
+        payload["action"] = "test"
+        handler = _FakeHandler(json.dumps(payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        assert handler.response_code == 200
+        assert body["applied"] is False
+        assert body["mutated"] is False
+        assert body["probe"]["ok"] is True
+        assert body["probe"]["verifiedAt"] == "2026-07-26T00:00:00+00:00"
+        assert probes[0][0]["provider"]["baseUrl"] == "https://gpu.example.test/v1"
+        assert probes[0][1] == "unit-test-provider-token"
+        assert "unit-test-provider-token" not in dumped
+        assert not (tmp_path / "remote-provider").exists()
+
+    def test_apply_configure_probe_failure_does_not_write_state_or_secret(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+
+        def failing_probe(_route, *, provider_secret):
+            assert provider_secret == "unit-test-provider-token"
+            raise _mod._RemoteProviderProbeError(
+                502,
+                "provider_unreachable",
+                "remote provider probe failed: no route",
+            )
+
+        monkeypatch.setattr(_mod, "_probe_remote_provider_direct", failing_probe)
+        handler = _FakeHandler(json.dumps(self._configure_payload()).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        assert handler.response_code == 502
+        assert body == {
+            "error": "remote provider probe failed: no route",
+            "code": "provider_unreachable",
+        }
+        assert "unit-test-provider-token" not in dumped
+        assert not (tmp_path / "remote-provider").exists()
+
+    def test_apply_test_probe_failure_does_not_write_state_or_leak_secret(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+
+        def failing_probe(_route, *, provider_secret):
+            assert provider_secret == "unit-test-provider-token"
+            raise _mod._RemoteProviderProbeError(
+                502,
+                "provider_unreachable",
+                "remote provider probe failed: no route",
+            )
+
+        monkeypatch.setattr(_mod, "_probe_remote_provider_direct", failing_probe)
+        payload = self._configure_payload()
+        payload["action"] = "test"
+        handler = _FakeHandler(json.dumps(payload).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        assert handler.response_code == 502
+        assert body == {
+            "error": "remote provider probe failed: no route",
+            "code": "provider_unreachable",
+        }
+        assert "unit-test-provider-token" not in dumped
+        assert not (tmp_path / "remote-provider").exists()
+
+    def test_apply_disable_keeps_existing_secret(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": False, "reason": "not_activated"},
+        )
+        root = tmp_path / "remote-provider"
+        secret_path = root / "secrets" / "provider-api-key"
+        secret_path.parent.mkdir(parents=True)
+        secret_path.write_text("old-provider-token\n", encoding="utf-8")
+        active_plan = _mod._plan_remote_provider_lifecycle_operation(
+            self._configure_payload()
+        )
+        (root / "routing-state.json").write_text(
+            json.dumps(_mod._remote_provider_route_state_from_plan(active_plan)),
+            encoding="utf-8",
+        )
+        handler = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        assert handler.response_code == 200
+        assert state["enabled"] is False
+        assert state["provider"] is None
+        assert state["resume"]["available"] is True
+        assert len(state["resume"]["profileSha256"]) == 64
+        profile = root / "provider-profile.json"
+        assert profile.exists()
+        if os.name != "nt":
+            assert stat.S_IMODE(profile.stat().st_mode) == 0o600
+        assert secret_path.read_text(encoding="utf-8") == "old-provider-token\n"
+
+    def test_apply_enable_reproves_saved_direct_route_without_new_secrets(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        probes = self._patch_successful_probe(monkeypatch)
+        activations = []
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: activations.append(route) or {
+                "active": True,
+                "proven": True,
+                "model": route["provider"]["model"],
+            },
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": True, "proven": True},
+        )
+
+        configure = _FakeHandler(
+            json.dumps(self._configure_payload()).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(configure)
+        disable = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable)
+        enable = _FakeHandler(json.dumps({"action": "enable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(enable)
+
+        root = tmp_path / "remote-provider"
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        body = enable.parse_response()
+        assert configure.response_code == 200
+        assert disable.response_code == 200
+        assert enable.response_code == 200
+        assert body["action"] == "enable"
+        assert body["applied"] is True
+        assert body["staged"] is False
+        assert body["probe"]["ok"] is True
+        assert state["enabled"] is True
+        assert state["provider"]["model"] == "qwen/remote:latest"
+        assert state["status"]["proven"] is True
+        assert state["resume"]["available"] is True
+        assert len(probes) == 2
+        assert probes[-1][1] == "unit-test-provider-token"
+        assert len(activations) == 2
+
+    def test_apply_enable_stages_saved_ssh_route_for_fresh_egress_proof(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": True, "proven": True},
+        )
+        configure = _FakeHandler(
+            json.dumps(self._ssh_configure_payload()).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(configure)
+        disable = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable)
+        enable = _FakeHandler(json.dumps({"action": "enable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(enable)
+
+        body = enable.parse_response()
+        state = json.loads(
+            (tmp_path / "remote-provider" / "routing-state.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert configure.response_code == 200
+        assert disable.response_code == 200
+        assert enable.response_code == 200
+        assert body["action"] == "enable"
+        assert body["applied"] is False
+        assert body["staged"] is True
+        assert body["proof"]["reason"] == "pending-ssh-tunnel-proof"
+        assert state["enabled"] is True
+        assert state["provider"]["transport"] == "ssh"
+        assert state["status"]["proven"] is False
+        assert state["resume"]["available"] is True
+
+    def test_apply_enable_rejects_tampered_saved_profile_and_stays_disabled(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        self._patch_successful_probe(monkeypatch)
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {"active": True, "proven": True},
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": True, "proven": True},
+        )
+        configure = _FakeHandler(
+            json.dumps(self._configure_payload()).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(configure)
+        disable = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable)
+        profile = tmp_path / "remote-provider" / "provider-profile.json"
+        profile.write_text(profile.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        enable = _FakeHandler(json.dumps({"action": "enable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(enable)
+
+        state = json.loads(
+            (tmp_path / "remote-provider" / "routing-state.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert enable.response_code == 500
+        assert "fingerprint does not match" in enable.parse_response()["error"]
+        assert state["enabled"] is False
+
+    def test_apply_disable_drops_stale_resume_instead_of_blocking_local_fallback(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        self._patch_successful_probe(monkeypatch)
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {"active": True, "proven": True},
+        )
+        deactivations = []
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: deactivations.append(True) or {
+                "active": False,
+                "restored": True,
+                "proven": True,
+            },
+        )
+        configure = _FakeHandler(
+            json.dumps(self._configure_payload()).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(configure)
+        disable_once = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable_once)
+        root = tmp_path / "remote-provider"
+        profile = root / "provider-profile.json"
+        profile.write_text(profile.read_text(encoding="utf-8") + " ", encoding="utf-8")
+
+        disable_again = _FakeHandler(
+            json.dumps({"action": "disable"}).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(disable_again)
+
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        assert configure.response_code == 200
+        assert disable_once.response_code == 200
+        assert disable_again.response_code == 200
+        assert state["enabled"] is False
+        assert "resume" not in state
+        assert profile.exists()
+        assert deactivations == [True, True]
+
+    def test_apply_disable_restores_local_when_enabled_route_cannot_be_saved(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        restored = []
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: restored.append(True) or {
+                "active": False,
+                "restored": True,
+                "proven": True,
+            },
+        )
+        root = tmp_path / "remote-provider"
+        root.mkdir(parents=True)
+        (root / "routing-state.json").write_text(
+            json.dumps({
+                "schema": _mod._REMOTE_PROVIDER_ROUTING_STATE_SCHEMA,
+                "enabled": True,
+                "mode": "cloud",
+                "provider": None,
+            }),
+            encoding="utf-8",
+        )
+
+        disable = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable)
+
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        assert disable.response_code == 200
+        assert state["enabled"] is False
+        assert "resume" not in state
+        assert restored == [True]
+
+    def test_apply_disable_retains_prior_resume_when_profile_rewrite_fails(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        self._patch_successful_probe(monkeypatch)
+        monkeypatch.setattr(
+            _mod,
+            "_activate_remote_provider_route",
+            lambda route: {"active": True, "proven": True},
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": True, "proven": True},
+        )
+        configure = _FakeHandler(
+            json.dumps(self._configure_payload()).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(configure)
+        disable_once = _FakeHandler(json.dumps({"action": "disable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(disable_once)
+        root = tmp_path / "remote-provider"
+        paused_state = json.loads(
+            (root / "routing-state.json").read_text(encoding="utf-8")
+        )
+        original_resume = paused_state["resume"]
+        enable = _FakeHandler(json.dumps({"action": "enable"}).encode("utf-8"))
+        _mod.AgentHandler._handle_remote_provider_apply(enable)
+        enabled_state = json.loads(
+            (root / "routing-state.json").read_text(encoding="utf-8")
+        )
+        assert enabled_state["resume"] == original_resume
+
+        monkeypatch.setattr(
+            _mod,
+            "_write_remote_provider_profile",
+            lambda _route: (_ for _ in ()).throw(RuntimeError("simulated write failure")),
+        )
+        disable_again = _FakeHandler(
+            json.dumps({"action": "disable"}).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_remote_provider_apply(disable_again)
+
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        assert configure.response_code == 200
+        assert disable_once.response_code == 200
+        assert enable.response_code == 200
+        assert disable_again.response_code == 200
+        assert state["enabled"] is False
+        assert state["resume"] == original_resume
+
+    def test_apply_remove_deletes_route_state_and_secrets(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(
+            _mod,
+            "_deactivate_remote_provider_route",
+            lambda: {"active": False, "restored": False, "reason": "not_activated"},
+        )
+        root = tmp_path / "remote-provider"
+        secret_dir = root / "secrets"
+        secret_dir.mkdir(parents=True)
+        (root / "routing-state.json").write_text(
+            json.dumps({"schema": "ods.remote-routing-state.v1", "enabled": True}),
+            encoding="utf-8",
+        )
+        (root / "provider-profile.json").write_text("saved-profile\n", encoding="utf-8")
+        for filename in ("provider-api-key", "peer-token", "ssh-identity", "known_hosts"):
+            (secret_dir / filename).write_text(f"{filename}\n", encoding="utf-8")
+        handler = _FakeHandler(json.dumps({"action": "remove"}).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        assert handler.response_code == 200
+        assert not (root / "routing-state.json").exists()
+        assert not (root / "provider-profile.json").exists()
+        assert not (secret_dir / "provider-api-key").exists()
+        assert not (secret_dir / "peer-token").exists()
+        assert not (secret_dir / "ssh-identity").exists()
+        assert not (secret_dir / "known_hosts").exists()
+
+    def test_apply_rolls_back_partial_write_failure(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        self._patch_successful_probe(monkeypatch)
+        root = tmp_path / "remote-provider"
+        secret_path = root / "secrets" / "provider-api-key"
+        secret_path.parent.mkdir(parents=True)
+        old_state = {
+            "schema": "ods.remote-routing-state.v1",
+            "enabled": True,
+            "provider": {"baseUrl": "https://old.example.test/v1"},
+        }
+        (root / "routing-state.json").write_text(json.dumps(old_state), encoding="utf-8")
+        activation_public = root / "activation-public.json"
+        activation_public.write_text("known-good-activation\n", encoding="utf-8")
+        secret_path.write_text("old-provider-token\n", encoding="utf-8")
+        real_atomic_write = _mod._atomic_write_text
+        failed_once = {"value": False}
+
+        def flaky_atomic_write(path, text, *args, **kwargs):
+            if path.name == "routing-state.json" and not failed_once["value"]:
+                failed_once["value"] = True
+                raise RuntimeError("simulated route-state write failure")
+            return real_atomic_write(path, text, *args, **kwargs)
+
+        monkeypatch.setattr(_mod, "_atomic_write_text", flaky_atomic_write)
+        handler = _FakeHandler(json.dumps(self._configure_payload()).encode("utf-8"))
+
+        _mod.AgentHandler._handle_remote_provider_apply(handler)
+
+        body = handler.parse_response()
+        dumped = json.dumps(body, sort_keys=True)
+        state = json.loads((root / "routing-state.json").read_text(encoding="utf-8"))
+        assert handler.response_code == 500
+        assert body["rollback"] == {"attempted": True, "ok": True}
+        assert state == old_state
+        assert activation_public.read_text(encoding="utf-8") == "known-good-activation\n"
+        assert secret_path.read_text(encoding="utf-8") == "old-provider-token\n"
+        if os.name != "nt":
+            assert stat.S_IMODE(secret_path.stat().st_mode) == 0o640
+        assert "unit-test-provider-token" not in dumped
+
+    def test_managed_pixel_runtime_recovers_concrete_gateway_model(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        install_dir = tmp_path / "ods"
+        onboarding = install_dir / "data" / "pixel" / "onboarding.json"
+        onboarding.parent.mkdir(parents=True)
+        onboarding.write_text(
+            json.dumps(
+                {
+                    "modelProvider": "ods-gateway",
+                    "modelId": "ods/current",
+                    "modelName": "ODS Current (org/qwen+tools:remote)",
+                    "modelContextWindow": 131072,
+                    "modelMaxTokens": 8192,
+                    "modelReasoning": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        onboarding.chmod(0o600)
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(
+            _mod,
+            "_ods_managed_pixel_identity",
+            lambda: ("pixel-owner", tmp_path / "home"),
+        )
+        real_snapshot = _mod._snapshot_text_file
+        monkeypatch.setattr(
+            _mod,
+            "_snapshot_text_file",
+            lambda path: {
+                **real_snapshot(path),
+                "mode": 0o600,
+            },
+        )
+
+        assert _mod._managed_pixel_runtime_contract() == {
+            "model": "org/qwen+tools:remote",
+            "contextLength": 131072,
+            "maxTokens": 8192,
+            "reasoning": True,
+        }
+
+        value = json.loads(onboarding.read_text(encoding="utf-8"))
+        value["modelName"] = "ODS Current (forged) trailing"
+        onboarding.write_text(json.dumps(value), encoding="utf-8")
+        onboarding.chmod(0o600)
+        with pytest.raises(RuntimeError, match="gateway model identity"):
+            _mod._managed_pixel_runtime_contract()
+
+    def test_activation_state_rejects_incomplete_previous_contract(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setattr(_mod, "DATA_DIR", tmp_path)
+        path = tmp_path / "remote-provider" / "activation-state.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": "ods.remote-provider-activation-state.v1",
+                    "phase": "active",
+                    "previous": {"odsMode": "local"},
+                    "remote": {
+                        "model": "org/qwen:remote",
+                        "contextLength": 32768,
+                        "maxTokens": 4096,
+                        "reasoning": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
+
+        with pytest.raises(RuntimeError, match="contract is invalid"):
+            _mod._read_remote_provider_activation_state()
+
+    def test_active_remote_pixel_runtime_requires_current_proven_custody_join(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        runtime = {
+            "model": "remote-owner-model",
+            "contextLength": 131072,
+            "maxTokens": 16384,
+            "reasoning": False,
+        }
+        route = {
+            "provider": {
+                "transport": "ssh",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                **runtime,
+            },
+            "status": {
+                "proven": True,
+                "lastProbe": {
+                    "schema": _mod._REMOTE_PROVIDER_PROBE_RECEIPT_SCHEMA,
+                    "ok": True,
+                    "verifiedAt": "2026-08-31T16:19:55Z",
+                    "endpoint": "/v1/models",
+                    "httpStatus": 200,
+                    "modelCount": 1,
+                    "resolution": {"ok": True, "addressCount": 0},
+                },
+            },
+        }
+        activation = {
+            "phase": "active",
+            "remote": runtime,
+            "routeFingerprint": _mod._remote_provider_route_fingerprint(route),
+        }
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path / "ods")
+        monkeypatch.setattr(
+            _mod, "_read_remote_provider_route_state_for_update", lambda: route,
+        )
+        monkeypatch.setattr(
+            _mod, "_read_remote_provider_activation_state", lambda: activation,
+        )
+        monkeypatch.setattr(
+            _mod,
+            "load_env",
+            lambda _path: {"ODS_MODE": "cloud", "LLM_API_URL": "http://litellm:4000"},
+        )
+        monkeypatch.setattr(_mod, "_managed_pixel_runtime_contract", lambda: runtime)
+
+        assert _mod._active_remote_provider_pixel_runtime() == runtime
+
+        activation["routeFingerprint"] = "0" * 64
+        assert _mod._active_remote_provider_pixel_runtime() is None
+        activation["routeFingerprint"] = _mod._remote_provider_route_fingerprint(route)
+
+        monkeypatch.setattr(
+            _mod,
+            "_managed_pixel_runtime_contract",
+            lambda: {**runtime, "maxTokens": 8192},
+        )
+        assert _mod._active_remote_provider_pixel_runtime() is None
+        monkeypatch.setattr(_mod, "_managed_pixel_runtime_contract", lambda: runtime)
+
+        monkeypatch.setattr(
+            _mod,
+            "load_env",
+            lambda _path: {"ODS_MODE": "local", "LLM_API_URL": "http://llama-server:8080"},
+        )
+        assert _mod._active_remote_provider_pixel_runtime() is None
+        monkeypatch.setattr(
+            _mod,
+            "load_env",
+            lambda _path: {"ODS_MODE": "cloud", "LLM_API_URL": "http://litellm:4000"},
+        )
+
+        route["status"]["proven"] = False
+        assert _mod._active_remote_provider_pixel_runtime() is None
+
+    def test_consumer_activation_and_deactivation_restore_exact_prior_route(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        install_dir = tmp_path / "ods"
+        data_dir = install_dir / "data"
+        cloud_path = install_dir / "config" / "litellm" / "cloud.yaml"
+        cloud_path.parent.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        original_env = (
+            "ODS_MODE=local\n"
+            "LLM_API_URL=http://llama-server:8080\n"
+            "LITELLM_KEY=unit-test-litellm-key\n"
+        )
+        original_cloud = "model_list:\n  - model_name: previous-cloud\n"
+        env_path.write_text(original_env, encoding="utf-8")
+        cloud_path.write_text(original_cloud, encoding="utf-8")
+        env_path.chmod(0o600)
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "DATA_DIR", data_dir)
+
+        local_pixel = {
+            "model": "qwen-local",
+            "contextLength": 65536,
+            "maxTokens": 4096,
+            "reasoning": False,
+        }
+        remote_pixel = {
+            "model": "qwen/remote:latest",
+            "contextLength": 32768,
+            "maxTokens": 4096,
+            "reasoning": False,
+        }
+        current_pixel = {"value": local_pixel}
+        reconciled = []
+        verified = []
+        monkeypatch.setattr(
+            _mod, "_managed_pixel_runtime_contract", lambda: current_pixel["value"]
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_capture_container_state",
+            lambda _name: {"exists": True, "running": True},
+        )
+        monkeypatch.setattr(_mod, "_restart_existing_container", lambda *a, **k: True)
+        monkeypatch.setattr(_mod, "_restore_container_state", lambda *a, **k: True)
+        monkeypatch.setattr(_mod, "_wait_for_container_health", lambda _name: None)
+        monkeypatch.setattr(
+            _mod,
+            "_verify_litellm_route",
+            lambda env, *, model="default": verified.append((env["ODS_MODE"], model)),
+        )
+
+        def fake_render(route, env):
+            assert route["provider"]["model"] == "qwen/remote:latest"
+            assert env["ODS_MODE"] == "cloud"
+            cloud_path.write_text("model_list:\n  - model_name: ods/current\n", encoding="utf-8")
+
+        def fake_reconcile(contract):
+            reconciled.append(contract)
+            current_pixel["value"] = contract
+            return "reconciled"
+
+        monkeypatch.setattr(_mod, "_render_remote_provider_cloud_config", fake_render)
+        monkeypatch.setattr(_mod, "_reconcile_managed_pixel_contract", fake_reconcile)
+        private_writes = []
+        real_private_write = _mod._write_remote_provider_activation_state
+        real_public_write = _mod._write_remote_provider_activation_public
+
+        def track_private(value):
+            private_writes.append(("private", value["phase"]))
+            real_private_write(value)
+
+        def track_public(value):
+            private_writes.append(("public", value["proven"]))
+            real_public_write(value)
+
+        monkeypatch.setattr(_mod, "_write_remote_provider_activation_state", track_private)
+        monkeypatch.setattr(_mod, "_write_remote_provider_activation_public", track_public)
+        route = self._configure_payload()
+        plan = _mod._plan_remote_provider_lifecycle_operation(route)
+
+        activation = _mod._activate_remote_provider_route(plan["route"])
+
+        assert activation["active"] is True
+        assert activation["proven"] is True
+        assert _mod.load_env(env_path)["ODS_MODE"] == "cloud"
+        assert _mod.load_env(env_path)["LLM_API_URL"] == "http://litellm:4000"
+        assert cloud_path.read_text(encoding="utf-8") == (
+            "model_list:\n  - model_name: ods/current\n"
+        )
+        assert reconciled[-1] == remote_pixel
+        assert verified[-1] == ("cloud", "ods/current")
+        public = json.loads(
+            (data_dir / "remote-provider" / "activation-public.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert public["active"] is True
+        assert public["model"] == "qwen/remote:latest"
+        assert "unit-test-litellm-key" not in json.dumps(public)
+        assert private_writes[:3] == [
+            ("private", "staging"),
+            ("private", "active"),
+            ("public", True),
+        ]
+
+        current = _mod._verify_current_remote_provider_consumers(plan["route"], remote_pixel)
+        assert current["unchanged"] is True
+        assert current["pixel"] == "reconciled"
+        assert current_pixel["value"] == remote_pixel
+
+        deactivation = _mod._deactivate_remote_provider_route()
+
+        assert deactivation["restored"] is True
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert cloud_path.read_text(encoding="utf-8") == original_cloud
+        assert reconciled[-1] == local_pixel
+        assert verified[-1] == ("local", "ods/current")
+        assert not (data_dir / "remote-provider" / "activation-state.json").exists()
+        assert not (data_dir / "remote-provider" / "activation-public.json").exists()
+
+    def test_consumer_activation_failure_restores_config_and_never_claims_ready(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        install_dir = tmp_path / "ods"
+        data_dir = install_dir / "data"
+        cloud_path = install_dir / "config" / "litellm" / "cloud.yaml"
+        cloud_path.parent.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        original_env = "ODS_MODE=local\nLLM_API_URL=http://llama-server:8080\n"
+        original_cloud = "known-good-cloud\n"
+        env_path.write_text(original_env, encoding="utf-8")
+        cloud_path.write_text(original_cloud, encoding="utf-8")
+        env_path.chmod(0o600)
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "DATA_DIR", data_dir)
+        monkeypatch.setattr(_mod, "_managed_pixel_runtime_contract", lambda: None)
+        monkeypatch.setattr(
+            _mod,
+            "_capture_container_state",
+            lambda _name: {"exists": True, "running": True},
+        )
+        monkeypatch.setattr(_mod, "_restart_existing_container", lambda *a, **k: True)
+        monkeypatch.setattr(_mod, "_restore_container_state", lambda *a, **k: True)
+        monkeypatch.setattr(_mod, "_wait_for_container_health", lambda _name: None)
+        monkeypatch.setattr(
+            _mod,
+            "_render_remote_provider_cloud_config",
+            lambda route, env: cloud_path.write_text("candidate-cloud\n", encoding="utf-8"),
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_verify_litellm_route",
+            lambda env, *, model="default": (_ for _ in ()).throw(
+                RuntimeError("simulated consumer proof failure")
+            ) if env.get("ODS_MODE") == "cloud" else None,
+        )
+        plan = _mod._plan_remote_provider_lifecycle_operation(self._configure_payload())
+
+        with pytest.raises(RuntimeError, match="simulated consumer proof failure"):
+            _mod._activate_remote_provider_route(plan["route"])
+
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert cloud_path.read_text(encoding="utf-8") == original_cloud
+        assert not (data_dir / "remote-provider" / "activation-state.json").exists()
+        assert not (data_dir / "remote-provider" / "activation-public.json").exists()
 
 
 class TestTailscaleStatus:
@@ -1697,6 +4029,8 @@ def env_update_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
     monkeypatch.setattr(_mod, "DATA_DIR", data_dir)
+    monkeypatch.setattr(_mod, "EXTENSIONS_DIR", install_dir / "extensions" / "services")
+    monkeypatch.setattr(_mod, "USER_EXTENSIONS_DIR", data_dir / "user-extensions")
     monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
     return install_dir, data_dir
 
@@ -1724,6 +4058,59 @@ class TestHandleEnvUpdate:
         # backup file actually exists where the response says it does
         backup_files = list((data_dir / "config-backups").glob(".env.backup.*"))
         assert len(backup_files) == 1
+
+    def test_same_second_updates_create_distinct_backups(
+        self, env_update_env, monkeypatch,
+    ):
+        install_dir, data_dir = env_update_env
+        real_datetime = _mod.datetime
+
+        class FrozenDateTime:
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 8, 27, 12, 34, 56, tzinfo=tz)
+
+        monkeypatch.setattr(_mod, "datetime", FrozenDateTime)
+
+        first = _FakeHandler(_make_body("ODS_AGENT_KEY=first\n"))
+        _mod.AgentHandler._handle_env_update(first)
+        second = _FakeHandler(_make_body("ODS_AGENT_KEY=second\n"))
+        _mod.AgentHandler._handle_env_update(second)
+
+        assert first.response_code == 200
+        assert second.response_code == 200
+        first_backup = first.parse_response()["backup_path"]
+        second_backup = second.parse_response()["backup_path"]
+        assert first_backup != second_backup
+        backup_files = list((data_dir / "config-backups").glob(".env.backup.*"))
+        assert len(backup_files) == 2
+        assert {path.read_text(encoding="utf-8") for path in backup_files} == {
+            "ODS_AGENT_KEY=existing\n",
+            "ODS_AGENT_KEY=first\n",
+        }
+        assert (install_dir / ".env").read_text(encoding="utf-8") == (
+            "ODS_AGENT_KEY=second\n"
+        )
+
+    def test_proxy_enabled_forces_auth_and_reports_saved_value(self, env_update_env):
+        install_dir, _ = env_update_env
+        proxy_dir = _mod.EXTENSIONS_DIR / "ods-proxy"
+        proxy_dir.mkdir(parents=True)
+        (proxy_dir / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        body = _make_body(
+            "ODS_AGENT_KEY=newvalue\n WEBUI_AUTH = false\nWEBUI_AUTH=false\n"
+        )
+        handler = _FakeHandler(body)
+
+        _mod.AgentHandler._handle_env_update(handler)
+
+        assert handler.response_code == 200
+        env_text = (install_dir / ".env").read_text(encoding="utf-8")
+        assert env_text.count("WEBUI_AUTH=true") == 1
+        assert "WEBUI_AUTH=false" not in env_text
+        response = handler.parse_response()
+        assert response["enforced_values"] == {"WEBUI_AUTH": "true"}
+        assert "raw_text" not in response
 
     def test_413_oversize_body(self, env_update_env):
         # Construct headers claiming body is too large; rfile content is irrelevant.
@@ -1842,6 +4229,7 @@ class TestHandleModelDownloadCancel:
         monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
         monkeypatch.setattr(_mod, "_model_download_thread", _AliveThread())
         monkeypatch.setattr(_mod, "_model_download_proc", proc)
+        monkeypatch.setattr(_mod, "_model_download_cancelable", True)
         _mod._model_download_cancel.clear()
 
         _mod.AgentHandler._handle_model_download_cancel(handler)
@@ -1850,6 +4238,962 @@ class TestHandleModelDownloadCancel:
         assert handler.parse_response()["status"] == "cancelling"
         assert _mod._model_download_cancel.is_set() is True
         assert proc.killed is True
+
+
+class TestModelActivationOwnership:
+
+    @pytest.mark.parametrize("contending_model", ["target-a", "target-b"])
+    def test_concurrent_request_reports_exact_active_target(
+        self,
+        monkeypatch,
+        contending_model,
+    ):
+        entered = _mod.threading.Event()
+        release = _mod.threading.Event()
+
+        def blocking_activate(handler, model_id):
+            assert model_id == "target-a"
+            entered.set()
+            assert release.wait(timeout=2)
+            _mod.json_response(handler, 200, {"status": "activated", "model_id": model_id})
+
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        owner = _FakeHandler(json.dumps({"model_id": "target-a"}).encode("utf-8"))
+        owner._do_model_activate = types.MethodType(blocking_activate, owner)
+        owner_thread = _mod.threading.Thread(
+            target=_mod.AgentHandler._handle_model_activate,
+            args=(owner,),
+        )
+        owner_thread.start()
+        assert entered.wait(timeout=2)
+
+        contender = _FakeHandler(
+            json.dumps({"model_id": contending_model}).encode("utf-8")
+        )
+        _mod.AgentHandler._handle_model_activate(contender)
+
+        assert contender.response_code == 409
+        response = contender.parse_response()
+        assert response["activeModelId"] == "target-a"
+        release.set()
+        owner_thread.join(timeout=2)
+        assert not owner_thread.is_alive()
+        assert owner.response_code == 200
+        assert _mod._model_activation_target is None
+        assert _mod._model_activate_lock.acquire(blocking=False)
+        _mod._model_activate_lock.release()
+
+    def test_target_is_cleared_when_activation_raises(self, monkeypatch):
+        def failed_activate(_handler, _model_id):
+            raise RuntimeError("activation failed")
+
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        handler = _FakeHandler(json.dumps({"model_id": "target-a"}).encode("utf-8"))
+        handler._do_model_activate = types.MethodType(failed_activate, handler)
+
+        with pytest.raises(RuntimeError, match="activation failed"):
+            _mod.AgentHandler._handle_model_activate(handler)
+
+        assert _mod._model_activation_target is None
+        assert _mod._model_activate_lock.acquire(blocking=False)
+        _mod._model_activate_lock.release()
+
+    def test_model_status_reports_activation_lifecycle(self, monkeypatch):
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        acquired, _active = _mod._begin_model_lifecycle("model_activation", "target-a")
+        assert acquired
+        try:
+            handler = _FakeHandler(b"")
+            _mod.AgentHandler._handle_model_status(handler)
+        finally:
+            _mod._end_model_lifecycle("model_activation")
+
+        assert handler.response_code == 200
+        response = handler.parse_response()
+        assert response["status"] == "idle"
+        assert response["lifecycleActive"] is True
+        assert response["activeOperation"] == "model_activation"
+        assert response["activeTarget"] == "target-a"
+        assert response["activeModelId"] == "target-a"
+
+    def test_model_status_projects_only_active_agent_viability(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir = tmp_path / "ods"
+        state_path = install_dir / "data" / "model-state.json"
+        state_path.parent.mkdir(parents=True)
+        state = _mod._switchboard_state.initial_state()
+        state["seq"] = 1
+        state["routeSeq"] = 1
+        state["desired"] = {"catalogId": "chat-only"}
+        state["active"] = {
+            "routeSeq": 1,
+            "catalogId": "chat-only",
+            "runtimeModelId": "chat-only.gguf",
+            "publicModel": "ods/current",
+            "backend": {
+                "kind": "llama-server",
+                "endpointId": "llama-server-default",
+                "nativeRoute": None,
+            },
+            "contextLength": 32768,
+            "capabilities": {
+                "chat": True,
+                "tools": False,
+                "vision": False,
+                "agentViable": False,
+            },
+            "verifiedAt": "2026-08-31T13:53:16Z",
+            "proof": {"identity": "chat-only.gguf", "completion": True},
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        response = handler.parse_response()
+        assert response == {"status": "idle", "activeAgentViable": False}
+        assert "runtimeModelId" not in response
+        assert "capabilities" not in response
+
+    def test_model_status_projects_active_remote_runtime_over_local_rollback(
+        self, tmp_path, monkeypatch,
+    ):
+        runtime = {
+            "model": "remote-owner-model",
+            "contextLength": 131072,
+            "maxTokens": 16384,
+            "reasoning": False,
+        }
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path / "ods")
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        monkeypatch.setattr(
+            _mod,
+            "_active_remote_provider_pixel_runtime",
+            lambda: runtime,
+        )
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response() == {
+            "status": "idle",
+            "activeAgentViable": True,
+            "activeRuntime": {"source": "remote-provider", **runtime},
+        }
+
+    def test_model_status_applies_new_pixel_specific_revocation(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir = tmp_path / "ods"
+        state_path = install_dir / "data" / "model-state.json"
+        state_path.parent.mkdir(parents=True)
+        (install_dir / "config").mkdir()
+        (install_dir / "config" / "model-library.json").write_text(
+            json.dumps({
+                "models": [{
+                    "id": "stale-qualified",
+                    "gguf_file": "model.gguf",
+                    "gguf_url": "https://huggingface.co/example/model.gguf",
+                    "app_compatibility": {
+                        "pixel_agent": {"status": "not_agent_viable"},
+                    },
+                }],
+            }),
+            encoding="utf-8",
+        )
+        state = _mod._switchboard_state.initial_state()
+        state["seq"] = 1
+        state["routeSeq"] = 1
+        state["desired"] = {"catalogId": "stale-qualified"}
+        state["active"] = {
+            "routeSeq": 1,
+            "catalogId": "stale-qualified",
+            "runtimeModelId": "model.gguf",
+            "publicModel": "ods/current",
+            "backend": {
+                "kind": "llama-server",
+                "endpointId": "llama-server-default",
+                "nativeRoute": None,
+            },
+            "contextLength": 65536,
+            "capabilities": {
+                "chat": True,
+                "tools": False,
+                "vision": False,
+                "agentViable": True,
+            },
+            "verifiedAt": "2026-08-31T13:53:16Z",
+            "proof": {"identity": "model.gguf", "completion": True},
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["activeAgentViable"] is False
+
+    def test_pixel_agent_viability_is_distinct_from_generic_chat_viability(self):
+        generic = {"app_compatibility": {"agent_viability": {"status": "verified"}}}
+        revoked = {
+            "app_compatibility": {
+                "agent_viability": {"status": "verified"},
+                "pixel_agent": {"status": "not_agent_viable"},
+            },
+        }
+        assert _mod._model_agent_viable(generic, 65536) is True
+        assert _mod._model_agent_viable(revoked, 65536) is False
+
+    def test_switchboard_route_requires_reproof_when_context_changes(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir = tmp_path / "ods"
+        (install_dir / "data").mkdir(parents=True)
+        (install_dir / "config").mkdir()
+        model = {
+            "id": "same-model",
+            "gguf_file": "same-model.gguf",
+            "llm_model_name": "same-model",
+            "gguf_url": "https://huggingface.co/example/same-model.gguf",
+        }
+        (install_dir / "config" / "model-library.json").write_text(
+            json.dumps({"models": [model]}),
+            encoding="utf-8",
+        )
+        (install_dir / ".env").write_text(
+            "ODS_MODE=local\n"
+            "GPU_BACKEND=cpu\n"
+            "GGUF_FILE=same-model.gguf\n"
+            "LLM_MODEL=same-model\n"
+            "CTX_SIZE=65536\n",
+            encoding="utf-8",
+        )
+        state_path = install_dir / "data" / "model-state.json"
+        _mod._switchboard_state.record_verified_route(
+            state_path,
+            catalog_id="same-model",
+            runtime_model_id="same-model.gguf",
+            backend_kind="llama-server",
+            endpoint_id="llama-server-default",
+            context_length=32768,
+            capabilities={
+                "chat": True,
+                "tools": False,
+                "vision": False,
+                "agentViable": False,
+            },
+            proof_identity="same-model.gguf",
+        )
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+
+        assert _mod._switchboard_state_needs_current_env_verification(state_path) is True
+        payload = {"status": "idle"}
+        _mod._project_switchboard_agent_viability(payload)
+        assert payload == {"status": "idle"}
+
+    @pytest.mark.parametrize("agent_viable", [True, False])
+    @pytest.mark.parametrize("backend", ["llama-server", "lemonade"])
+    def test_model_status_projects_verified_local_identity_without_onboarding(
+        self, tmp_path, monkeypatch, agent_viable, backend,
+    ):
+        install_dir = tmp_path / "ods"
+        install_dir.mkdir()
+        env = (
+            "ODS_MODE=local\nGPU_BACKEND=cpu\nLLM_MODEL=same-model\n"
+            "GGUF_FILE=same-model.gguf\nCTX_SIZE=65536\n"
+        )
+        if backend == "lemonade":
+            env += (
+                "LEMONADE_MODEL=same-model.gguf\n"
+                "LEMONADE_BASE_URL=http://host.docker.internal:8080/api/v1\n"
+                "LLM_BACKEND=lemonade\n"
+            )
+        (install_dir / ".env").write_text(env, encoding="utf-8")
+        state_path = install_dir / "data" / "model-state.json"
+        _mod._switchboard_state.record_verified_route(
+            state_path, catalog_id="same-model", runtime_model_id="same-model.gguf",
+            backend_kind=backend, endpoint_id=f"{backend}-default",
+            context_length=65536,
+            capabilities={"chat": True, "tools": False, "vision": False,
+                          "agentViable": agent_viable},
+            proof_identity="same-model.gguf",
+        )
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "_active_remote_provider_pixel_runtime", lambda: None)
+        payload = {"status": "idle"}
+        _mod._project_switchboard_agent_viability(payload)
+        assert payload["activeRuntime"] == {
+            "source": "local-switchboard", "model": "same-model.gguf",
+            "contextLength": 65536,
+        }
+        assert payload["activeAgentViable"] is agent_viable
+
+        # Missing proof and a cloud transition must not expose a local rollback
+        # route as Pixel's active runtime. This is a display rule, not admission.
+        (install_dir / ".env").write_text(env.replace("local", "cloud"), encoding="utf-8")
+        payload = {}
+        _mod._project_switchboard_agent_viability(payload)
+        assert "activeRuntime" not in payload
+        (install_dir / ".env").write_text(env, encoding="utf-8")
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        doc["active"]["proof"]["completion"] = False
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+        payload = {}
+        _mod._project_switchboard_agent_viability(payload)
+        assert "activeRuntime" not in payload
+
+    def test_non_activation_lock_owner_reports_unknown_target(self, monkeypatch):
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        handler = _FakeHandler(json.dumps({"model_id": "target-a"}).encode("utf-8"))
+        assert _mod._model_activate_lock.acquire(blocking=False)
+        try:
+            _mod.AgentHandler._handle_model_activate(handler)
+        finally:
+            _mod._model_activate_lock.release()
+
+        assert handler.response_code == 409
+        assert handler.parse_response()["activeModelId"] is None
+
+
+class TestModelLifecycleSerialization:
+
+    @pytest.fixture(autouse=True)
+    def _auth(self, monkeypatch):
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+
+    def test_activation_reports_background_update_owner(self):
+        acquired, _active = _mod._begin_model_lifecycle("system_update")
+        assert acquired
+        try:
+            handler = _FakeHandler(json.dumps({"model_id": "target"}).encode("utf-8"))
+            _mod.AgentHandler._handle_model_activate(handler)
+        finally:
+            _mod._end_model_lifecycle("system_update")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["code"] == "model_lifecycle_busy"
+        assert response["activeOperation"] == "system_update"
+
+    def test_delete_reports_artifact_verification_owner(self, tmp_path, monkeypatch):
+        install_dir = tmp_path / "install"
+        models_dir = install_dir / "data" / "models"
+        models_dir.mkdir(parents=True)
+        (models_dir / "target.gguf").write_bytes(b"model")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        acquired, _active = _mod._begin_model_lifecycle(
+            "artifact_verification",
+            "other.gguf",
+        )
+        assert acquired
+        try:
+            handler = _FakeHandler(
+                json.dumps({"gguf_file": "target.gguf"}).encode("utf-8")
+            )
+            _mod.AgentHandler._handle_model_delete(handler)
+        finally:
+            _mod._end_model_lifecycle("artifact_verification")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["activeOperation"] == "artifact_verification"
+        assert response["activeTarget"] == "other.gguf"
+
+    def test_update_reports_model_delete_owner(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_update_thread", None)
+        acquired, _active = _mod._begin_model_lifecycle("model_delete", "target.gguf")
+        assert acquired
+        try:
+            handler = _FakeHandler(b"{}")
+            _mod.AgentHandler._handle_update_start(handler)
+        finally:
+            _mod._end_model_lifecycle("model_delete")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["code"] == "model_lifecycle_busy"
+        assert response["activeOperation"] == "model_delete"
+
+    def test_download_reports_model_activation_owner(self, tmp_path, monkeypatch):
+        install_dir = tmp_path / "install"
+        (install_dir / "config").mkdir(parents=True)
+        (install_dir / "data" / "models").mkdir(parents=True)
+        model = {
+            "gguf_file": "target.gguf",
+            "gguf_url": "https://example.test/target.gguf",
+            "gguf_sha256": hashlib.sha256(b"model").hexdigest(),
+        }
+        (install_dir / "config" / "model-library.json").write_text(
+            json.dumps({"models": [model]}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        acquired, _active = _mod._begin_model_lifecycle("model_activation", "other")
+        assert acquired
+        try:
+            handler = _FakeHandler(json.dumps({
+                "gguf_file": model["gguf_file"],
+                "gguf_url": model["gguf_url"],
+            }).encode("utf-8"))
+            _mod.AgentHandler._handle_model_download(handler)
+        finally:
+            _mod._end_model_lifecycle("model_activation")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["activeOperation"] == "model_activation"
+        assert response["activeTarget"] == "other"
+
+
+class TestModelActivationModeAndMacosBridge:
+
+    def test_cloud_mode_rejects_local_activation_before_any_state_change(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        env_path = install_dir / ".env"
+        original_env = (
+            "ODS_MODE=cloud\n"
+            "GPU_BACKEND=apple\n"
+            "LLM_MODEL=cloud-router-model\n"
+            "GGUF_FILE=\n"
+            "LLM_API_URL=http://litellm:4000\n"
+        )
+        env_path.write_text(original_env, encoding="utf-8")
+        original_mtime = env_path.stat().st_mtime_ns
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+
+        def unexpected_mutation(*_args, **_kwargs):
+            raise AssertionError("cloud rejection must occur before runtime or bridge mutation")
+
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        monkeypatch.setattr(_mod, "_configure_macos_llm_bridge", unexpected_mutation)
+        monkeypatch.setattr(_mod.subprocess, "run", unexpected_mutation)
+        handler = _FakeHandler(json.dumps({"model_id": "local-target"}).encode("utf-8"))
+        handler._do_model_activate = types.MethodType(
+            _mod.AgentHandler._do_model_activate,
+            handler,
+        )
+
+        _mod.AgentHandler._handle_model_activate(handler)
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response == {
+            "error": "local_mode_required",
+            "code": "local_mode_required",
+            "reason": "effective_mode_not_local",
+            "message": "Local model activation is unavailable while effective ODS mode is 'cloud'.",
+            "effectiveMode": "cloud",
+            "configuredMode": "cloud",
+            "mode": "cloud",
+            "requestedModelId": "local-target",
+            "activeModelId": "cloud-router-model",
+        }
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert env_path.stat().st_mtime_ns == original_mtime
+        assert sorted(path.name for path in install_dir.iterdir()) == [".env"]
+        assert _mod._model_activation_target is None
+        assert _mod._model_activate_lock.acquire(blocking=False)
+        _mod._model_activate_lock.release()
+
+    def test_cloud_startup_cannot_be_changed_to_local_by_editing_env(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        env_path = install_dir / ".env"
+        original_env = (
+            "ODS_MODE=local\n"
+            "LLM_MODEL=cloud-router-model\n"
+            "GGUF_FILE=\n"
+        )
+        env_path.write_text(original_env, encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "STARTUP_ODS_MODE", "cloud")
+
+        def unexpected_mutation(*_args, **_kwargs):
+            raise AssertionError("mode mismatch must fail before runtime mutation")
+
+        monkeypatch.setattr(_mod.subprocess, "run", unexpected_mutation)
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "local-target")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["code"] == "ods_mode_mismatch"
+        assert response["reason"] == "mode_mismatch"
+        assert response["effectiveMode"] == "cloud"
+        assert response["configuredMode"] == "local"
+        assert response["requestedModelId"] == "local-target"
+        assert response["activeModelId"] == "cloud-router-model"
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert sorted(path.name for path in install_dir.iterdir()) == [".env"]
+
+    def test_unknown_startup_mode_fails_closed(self, tmp_path, monkeypatch):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        env_path = install_dir / ".env"
+        env_path.write_text("ODS_MODE=local\n", encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "STARTUP_ODS_MODE", "unknown")
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "local-target")
+
+        assert handler.response_code == 409
+        response = handler.parse_response()
+        assert response["code"] == "ods_mode_unknown"
+        assert response["reason"] == "mode_unknown"
+        assert response["effectiveMode"] == "unknown"
+        assert response["configuredMode"] == "local"
+
+    @pytest.mark.parametrize("mode", ["local", "hybrid", "lemonade"])
+    def test_matching_local_capable_modes_are_allowed(self, mode):
+        assert _mod._model_activation_mode_denial(mode, mode) is None
+
+    def test_cloud_mode_without_active_target_returns_explicit_null(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        (install_dir / ".env").write_text("ODS_MODE=cloud\n", encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "local-target")
+
+        assert handler.response_code == 409
+        assert handler.parse_response()["activeModelId"] is None
+
+    def test_unreadable_persisted_mode_fails_without_writing_state(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        env_path = install_dir / ".env"
+        original_env = "ODS_MODE=local\nGGUF_FILE=old-model.gguf\n"
+        env_path.write_text(original_env, encoding="utf-8")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+
+        def fail_load_env(_path):
+            raise OSError("cannot read env")
+
+        monkeypatch.setattr(_mod, "load_env", fail_load_env)
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "target-model")
+
+        assert handler.response_code == 500
+        assert "cannot read env" in handler.parse_response()["error"]
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert sorted(path.name for path in install_dir.iterdir()) == [".env"]
+
+    def test_direct_to_loopback_activation_recreates_bridge_after_old_listener_shutdown(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        models_dir = install_dir / "data" / "models"
+        config_dir = install_dir / "config"
+        llama_config_dir = config_dir / "llama-server"
+        bin_dir = install_dir / "bin"
+        models_dir.mkdir(parents=True)
+        llama_config_dir.mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        env_path.write_text(
+            "ODS_MODE=local\n"
+            "GPU_BACKEND=apple\n"
+            "BIND_ADDRESS=127.0.0.1\n"
+            "ODS_MACOS_HOST_GATEWAY=192.168.106.1\n"
+            "ODS_MACOS_VM_IP=192.168.106.2\n"
+            "ODS_NATIVE_LLAMA_PORT=9090\n"
+            "OLLAMA_PORT=8080\n"
+            "GGUF_FILE=old-model.gguf\n"
+            "LLM_MODEL=old-model\n"
+            "CTX_SIZE=2048\n",
+            encoding="utf-8",
+        )
+        (config_dir / "model-library.json").write_text(
+            json.dumps({
+                "models": [{
+                    "id": "target-model",
+                    "gguf_file": "new-model.gguf",
+                    "gguf_url": "https://example.test/new-model.gguf",
+                    "gguf_sha256": hashlib.sha256(b"model").hexdigest(),
+                    "llm_model_name": "new-model",
+                    "context_length": 4096,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (models_dir / "new-model.gguf").write_bytes(b"model")
+        (llama_config_dir / "models.ini").write_text(
+            "[old-model]\nfilename = old-model.gguf\n",
+            encoding="utf-8",
+        )
+        llama_bin = bin_dir / "llama-server"
+        llama_bin.write_bytes(b"binary")
+        events = []
+
+        def record_preflight(path):
+            events.append(("bridge-preflight", _mod.load_env(path)["BIND_ADDRESS"]))
+            return install_dir / "lib" / "constants.sh", install_dir / "lib" / "bridge-manager.sh"
+
+        def record_stop(pid_file):
+            events.append(("stop-old-direct-listener", pid_file.name))
+
+        def record_bridge(path):
+            current = _mod.load_env(path)
+            assert current["BIND_ADDRESS"] == "127.0.0.1"
+            assert current["GGUF_FILE"] == "new-model.gguf"
+            events.append(("recreate-loopback-bridge", current["ODS_MACOS_HOST_GATEWAY"]))
+
+        def record_launch(path, binary, log_path, pid_file):
+            events.append(("launch-loopback-listener", binary.name, pid_file.name))
+
+        def fake_run(cmd, **_kwargs):
+            if cmd and cmd[0] == "curl":
+                events.append(("validate-runtime", cmd[-1]))
+                if str(cmd[-1]).endswith("/props"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({
+                            "default_generation_settings": {"n_ctx": 4096},
+                        }),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "data": [{
+                            "id": "new-model",
+                            "status": {"value": "loaded"},
+                        }],
+                    }),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.delenv("ODS_HOST_INSTALL_DIR", raising=False)
+        monkeypatch.setattr(_mod.time, "sleep", lambda _seconds: None)
+        monkeypatch.setattr(_mod, "_require_macos_bridge_manager", record_preflight)
+        monkeypatch.setattr(_mod, "_stop_macos_native_llama_server", record_stop)
+        monkeypatch.setattr(_mod, "_configure_macos_llm_bridge", record_bridge)
+        monkeypatch.setattr(_mod, "_launch_native_llama_server", record_launch)
+        # This fixture covers the native model bridge, not an installed
+        # OpenCode service. The generic subprocess stub must not manufacture
+        # a running service and trigger a real localhost health request.
+        monkeypatch.setattr(
+            _mod, "_capture_managed_opencode_state",
+            lambda: {"system": "Darwin", "active": False},
+        )
+        monkeypatch.setattr(_mod, "_chat_completion_ready", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "target-model")
+
+        assert handler.response_code == 200
+        receipt = handler.parse_response()
+        assert receipt["status"] == "activated"
+        assert receipt["model_id"] == "target-model"
+        assert receipt["llm_model"] == "new-model"
+        assert receipt["gguf_file"] == "new-model.gguf"
+        assert receipt["context_length"] == 4096
+        assert receipt["consumers"]["dashboard"] == "live_env"
+        assert events[:5] == [
+            ("bridge-preflight", "127.0.0.1"),
+            ("stop-old-direct-listener", ".llama-server.pid"),
+            ("recreate-loopback-bridge", "192.168.106.1"),
+            ("launch-loopback-listener", "llama-server", ".llama-server.pid"),
+            ("validate-runtime", "http://127.0.0.1:9090/v1/models"),
+        ]
+
+    def test_bridge_adapter_invokes_installed_shared_manager(self, tmp_path, monkeypatch):
+        install_dir = tmp_path / "install"
+        lib_dir = install_dir / "lib"
+        lib_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        env_path.write_text("ODS_MODE=local\nBIND_ADDRESS=127.0.0.1\n", encoding="utf-8")
+        (lib_dir / "constants.sh").write_text("# constants\n", encoding="utf-8")
+        (lib_dir / "bridge-manager.sh").write_text("# manager\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "_find_usable_bash", lambda: "/bin/bash")
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        _mod._configure_macos_llm_bridge(env_path)
+
+        assert len(calls) == 1
+        cmd, kwargs = calls[0]
+        assert cmd[:2] == ["/bin/bash", "-c"]
+        assert cmd[-4:] == [
+            str(install_dir),
+            str(env_path),
+            str(lib_dir / "constants.sh"),
+            str(lib_dir / "bridge-manager.sh"),
+        ]
+        assert 'source "$bridge_manager_file"' in cmd[2]
+        assert 'macos_configure_llm_bridge_from_env "$env_file" "$install_dir"' in cmd[2]
+        assert 'cp -p "$target_file" "$tmp_file"' in cmd[2]
+        assert kwargs == {
+            "capture_output": True,
+            "text": True,
+            "timeout": 45,
+            "check": False,
+        }
+
+    def test_bridge_adapter_falls_back_to_source_macos_lib(self, tmp_path, monkeypatch):
+        install_dir = tmp_path / "install"
+        source_lib_dir = install_dir / "installers" / "macos" / "lib"
+        source_lib_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        env_path.write_text("ODS_MODE=local\nBIND_ADDRESS=127.0.0.1\n", encoding="utf-8")
+        (source_lib_dir / "constants.sh").write_text("# constants\n", encoding="utf-8")
+        (source_lib_dir / "bridge-manager.sh").write_text("# manager\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "_find_usable_bash", lambda: "/bin/bash")
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        _mod._configure_macos_llm_bridge(env_path)
+
+        assert len(calls) == 1
+        cmd, _kwargs = calls[0]
+        assert cmd[-4:] == [
+            str(install_dir),
+            str(env_path),
+            str(source_lib_dir / "constants.sh"),
+            str(source_lib_dir / "bridge-manager.sh"),
+        ]
+
+    def test_missing_bridge_manager_fails_before_listener_shutdown(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        env_path = tmp_path / ".env"
+        env_path.write_text("ODS_MODE=local\n", encoding="utf-8")
+
+        def missing_manager(_path):
+            raise RuntimeError("bridge manager missing")
+
+        def unexpected_transition(*_args, **_kwargs):
+            raise AssertionError("listener must remain untouched after failed preflight")
+
+        monkeypatch.setattr(_mod, "_require_macos_bridge_manager", missing_manager)
+        monkeypatch.setattr(_mod, "_stop_macos_native_llama_server", unexpected_transition)
+        monkeypatch.setattr(_mod, "_configure_macos_llm_bridge", unexpected_transition)
+        monkeypatch.setattr(_mod, "_launch_native_llama_server", unexpected_transition)
+
+        with pytest.raises(RuntimeError, match="bridge manager missing"):
+            _mod._restart_macos_native_llama_server(
+                env_path,
+                tmp_path / "llama-server",
+                tmp_path / "llama.log",
+                tmp_path / "llama.pid",
+            )
+
+
+class TestModelActivationLemonadePersistence:
+
+    def test_activation_never_persists_blank_lemonade_model_during_restore(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        models_dir = install_dir / "data" / "models"
+        config_dir = install_dir / "config"
+        (config_dir / "llama-server").mkdir(parents=True)
+        (config_dir / "litellm").mkdir(parents=True)
+        models_dir.mkdir(parents=True)
+        env_path = install_dir / ".env"
+        env_path.write_text(
+            "ODS_MODE=local\n"
+            "GPU_BACKEND=amd\n"
+            "GGUF_FILE=old-model.gguf\n"
+            "LLM_MODEL=old-model\n"
+            "LEMONADE_MODEL=extra.old-model.gguf\n"
+            "OLLAMA_PORT=11434\n"
+            "MAX_CONTEXT=32768\n"
+            "CTX_SIZE=32768\n",
+            encoding="utf-8",
+        )
+        payload = b"new model"
+        (models_dir / "new-model.gguf").write_bytes(payload)
+        (config_dir / "model-library.json").write_text(
+            json.dumps({
+                "models": [{
+                    "id": "target-model",
+                    "gguf_file": "new-model.gguf",
+                    "gguf_url": "https://example.test/new-model.gguf",
+                    "gguf_sha256": hashlib.sha256(payload).hexdigest(),
+                    "llm_model_name": "new-model",
+                    "context_length": 65536,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        observed_envs = []
+
+        def fake_compose_restart(_env):
+            observed_envs.append(_mod.load_env(env_path).copy())
+            raise RuntimeError("stop after env write")
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.delenv("ODS_HOST_INSTALL_DIR", raising=False)
+        monkeypatch.setattr(
+            _mod,
+            "_resolve_lemonade_model_id",
+            lambda _env, gguf_file, **_kwargs: f"extra.{gguf_file}",
+        )
+        monkeypatch.setattr(
+            _mod, "_compose_restart_llama_server", fake_compose_restart
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_capture_hermes_live_config",
+            lambda *_args, **_kwargs: {"exists": False},
+        )
+        monkeypatch.setattr(
+            _mod, "_remove_hermes_live_config", lambda *_args, **_kwargs: None
+        )
+        monkeypatch.setattr(
+            _mod, "_capture_perplexica_config", lambda *_args, **_kwargs: None
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_capture_container_state",
+            lambda _name: {"exists": False, "running": False},
+        )
+        monkeypatch.setattr(_mod, "_opencode_installed", lambda: False)
+        monkeypatch.setattr(
+            _mod,
+            "_capture_managed_opencode_state",
+            lambda: {"system": "Linux", "active": False},
+        )
+        handler = _FakeHandler(b"")
+
+        _mod.AgentHandler._do_model_activate(handler, "target-model")
+
+        assert handler.response_code == 500
+        assert observed_envs
+        pending_env = observed_envs[0]
+        assert pending_env["GGUF_FILE"] == "new-model.gguf"
+        assert pending_env["LEMONADE_MODEL"] == "extra.new-model.gguf"
+
+
+class TestModelActivationRuntimeIdentity:
+
+    @pytest.mark.parametrize(
+        ("loaded", "expected"),
+        [
+            ("extra.target-model.gguf", True),
+            ("target-model.gguf", True),
+            ("extra.other-model.gguf", False),
+            (False, False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_lemonade_requires_exact_nonempty_target(self, loaded, expected):
+        body = json.dumps({"status": "ok", "model_loaded": loaded})
+        assert _mod._check_lemonade_health(body, "target-model.gguf") is expected
+
+    def test_lemonade_rejects_target_when_health_is_not_ok(self):
+        body = json.dumps({
+            "status": "loading",
+            "model_loaded": "extra.target-model.gguf",
+        })
+        assert _mod._check_lemonade_health(body, "target-model.gguf") is False
+
+    @pytest.mark.parametrize(
+        ("loaded", "expected"),
+        [
+            ("extra.target-model.gguf", True),
+            (False, False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_generic_lemonade_health_rejects_false_and_empty_identity(
+        self,
+        loaded,
+        expected,
+    ):
+        assert _mod._check_lemonade_health(
+            json.dumps({"status": "ok", "model_loaded": loaded})
+        ) is expected
+
+    @pytest.mark.parametrize(
+        ("runtime_id", "status", "expected"),
+        [
+            ("target-runtime", "loaded", True),
+            ("/models/Target-Model.GGUF", "loaded", True),
+            ("other-runtime", "loaded", False),
+            ("target-runtime", "loading", False),
+            (False, "loaded", False),
+            ("", "loaded", False),
+        ],
+    )
+    def test_llama_requires_exact_loaded_target(self, runtime_id, status, expected):
+        body = json.dumps({
+            "data": [{"id": runtime_id, "status": {"value": status}}],
+        })
+        assert _mod._check_llama_model_identity(
+            body,
+            model_id="target-catalog-id",
+            gguf_file="target-model.gguf",
+            llm_model_name="target-runtime",
+        ) is expected
+
+    def test_llama_rejects_generic_health_and_nearby_model_name(self):
+        assert _mod._check_llama_model_identity(
+            '{"status":"ok"}',
+            model_id="phi-4-q4",
+            gguf_file="Phi-4-Q4_K_M.gguf",
+            llm_model_name="phi-4",
+        ) is False
+        assert _mod._check_llama_model_identity(
+            json.dumps({"data": [{"id": "phi-4-mini", "status": {"value": "loaded"}}]}),
+            model_id="phi-4-q4",
+            gguf_file="Phi-4-Q4_K_M.gguf",
+            llm_model_name="phi-4",
+        ) is False
 
 
 class TestNarrowInstallPullFlags:
@@ -2214,6 +5558,216 @@ class TestPrecreateDataDirs:
         # Named volume must not materialize as a directory anywhere we own.
         assert not (ext_dir / "named_vol").exists()
         assert not (install_dir / "named_vol").exists()
+
+
+class TestRootlessDataOwnershipRepair:
+    def test_runs_targeted_helper_for_builtin_linux_service(
+        self, tmp_path, monkeypatch,
+    ):
+        helper = tmp_path / "lib" / "rootless-ownership.sh"
+        helper.parent.mkdir()
+        helper.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        calls = []
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(_mod, "_find_usable_bash", lambda: "/bin/bash")
+        monkeypatch.setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return _mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        _mod._repair_rootless_data_ownership("hermes")
+
+        assert calls[0][0] == [
+            "/bin/bash", str(helper), str(tmp_path), "hermes",
+        ]
+        assert calls[0][1]["env"]["DOCKER_HOST"].endswith("docker.sock")
+        assert calls[0][1]["env"]["XDG_RUNTIME_DIR"] == "/run/user/1000"
+
+    @pytest.mark.parametrize("system", ["Windows", "Darwin"])
+    def test_non_linux_is_side_effect_free(self, system, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: system)
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "run",
+            lambda *args, **kwargs: pytest.fail("helper ran outside Linux"),
+        )
+
+        _mod._repair_rootless_data_ownership("hermes")
+
+    def test_unsupported_service_is_side_effect_free(self, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "run",
+            lambda *args, **kwargs: pytest.fail("helper ran for unsupported service"),
+        )
+
+        _mod._repair_rootless_data_ownership("custom-extension")
+
+    def test_failure_prevents_compose_start(self, monkeypatch):
+        compose_calls = []
+        monkeypatch.setattr(_mod, "resolve_compose_flags", lambda: ["-f", "base.yml"])
+        monkeypatch.setattr(_mod, "_precreate_data_dirs", lambda _sid: None)
+        monkeypatch.setattr(
+            _mod,
+            "_repair_rootless_data_ownership",
+            lambda _sid: (_ for _ in ()).throw(RuntimeError("ownership mismatch")),
+        )
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "run",
+            lambda *args, **kwargs: compose_calls.append(args),
+        )
+
+        ok, error = _mod.docker_compose_action("hermes", "start")
+
+        assert ok is False
+        assert error == "ownership mismatch"
+        assert compose_calls == []
+
+
+class TestProxyAuthStart:
+    def test_auth_is_persisted_and_applied_before_proxy_start(
+        self, tmp_path, monkeypatch,
+    ):
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            "BIND_ADDRESS=127.0.0.1\nWEBUI_AUTH=false\nWEBUI_AUTH=false\n",
+            encoding="utf-8",
+        )
+        calls = []
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        monkeypatch.setattr(
+            _mod, "resolve_compose_flags", lambda: ["-f", "base.yml"],
+        )
+        monkeypatch.setattr(_mod, "_precreate_data_dirs", lambda _sid: None)
+        monkeypatch.setattr(
+            _mod, "_repair_rootless_data_ownership", lambda _sid: None,
+        )
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        ok, error = _mod.docker_compose_action("ods-proxy", "start")
+
+        assert ok is True
+        assert error == ""
+        assert env_path.read_text(encoding="utf-8").count("WEBUI_AUTH=true") == 1
+        assert "WEBUI_AUTH=false" not in env_path.read_text(encoding="utf-8")
+        assert calls[0][0][-5:] == [
+            "up", "-d", "--no-deps", "--force-recreate", "open-webui",
+        ]
+        assert calls[0][1]["env"]["WEBUI_AUTH"] == "true"
+        assert calls[1][0][-3:] == ["up", "-d", "ods-proxy"]
+
+    def test_proxy_does_not_start_when_auth_recreate_fails(
+        self, tmp_path, monkeypatch,
+    ):
+        (tmp_path / ".env").write_text(
+            "WEBUI_AUTH=false\n",
+            encoding="utf-8",
+        )
+        calls = []
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        monkeypatch.setattr(
+            _mod, "resolve_compose_flags", lambda: ["-f", "base.yml"],
+        )
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "recreate failed")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        ok, error = _mod.docker_compose_action("ods-proxy", "start")
+
+        assert ok is False
+        assert "ods-proxy was not started" in error
+        assert len(calls) == 1
+        assert calls[0][-1] == "open-webui"
+        assert (tmp_path / ".env").read_text(encoding="utf-8") == (
+            "WEBUI_AUTH=true\n"
+        )
+
+    def test_open_webui_start_keeps_auth_on_when_proxy_is_enabled(
+        self, tmp_path, monkeypatch,
+    ):
+        env_path = tmp_path / ".env"
+        env_path.write_text("WEBUI_AUTH=false\n", encoding="utf-8")
+        extensions_dir = tmp_path / "extensions" / "services"
+        proxy_dir = extensions_dir / "ods-proxy"
+        proxy_dir.mkdir(parents=True)
+        (proxy_dir / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        calls = []
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        monkeypatch.setattr(_mod, "EXTENSIONS_DIR", extensions_dir)
+        monkeypatch.setattr(
+            _mod, "USER_EXTENSIONS_DIR", tmp_path / "data" / "user-extensions",
+        )
+        monkeypatch.setattr(
+            _mod, "resolve_compose_flags", lambda: ["-f", "base.yml"],
+        )
+        monkeypatch.setattr(_mod, "_precreate_data_dirs", lambda _sid: None)
+        monkeypatch.setattr(
+            _mod, "_repair_rootless_data_ownership", lambda _sid: None,
+        )
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        ok, error = _mod.docker_compose_action("open-webui", "start")
+
+        assert ok is True
+        assert error == ""
+        assert env_path.read_text(encoding="utf-8") == "WEBUI_AUTH=true\n"
+        assert calls[0][0][-3:] == ["up", "-d", "open-webui"]
+        assert calls[0][1]["env"]["WEBUI_AUTH"] == "true"
+
+    def test_core_recreate_keeps_auth_on_when_proxy_is_enabled(
+        self, tmp_path, monkeypatch,
+    ):
+        extensions_dir = tmp_path / "extensions" / "services"
+        proxy_dir = extensions_dir / "ods-proxy"
+        proxy_dir.mkdir(parents=True)
+        (proxy_dir / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        calls = []
+
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        monkeypatch.setattr(_mod, "EXTENSIONS_DIR", extensions_dir)
+        monkeypatch.setattr(
+            _mod, "USER_EXTENSIONS_DIR", tmp_path / "data" / "user-extensions",
+        )
+        monkeypatch.setattr(_mod, "CORE_SERVICE_IDS", {"open-webui"})
+        monkeypatch.setattr(
+            _mod, "resolve_compose_flags", lambda: ["-f", "base.yml"],
+        )
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+
+        ok, error = _mod.docker_compose_recreate(["open-webui"])
+
+        assert ok is True
+        assert error == ""
+        assert calls[0][1]["env"]["WEBUI_AUTH"] == "true"
 
 
 class TestInstallRunningStateVerification:
@@ -3207,6 +6761,102 @@ class TestModelDownloadCatalogUnavailable:
         assert body["error"] == "Model not in library catalog"
 
 
+class TestModelDeleteSafety:
+
+    def _setup(self, tmp_path, monkeypatch, *, active="other.gguf"):
+        install_dir = tmp_path / "install"
+        models_dir = install_dir / "data" / "models"
+        (install_dir / "config").mkdir(parents=True)
+        models_dir.mkdir(parents=True)
+        (install_dir / ".env").write_text(
+            f"GPU_BACKEND=nvidia\nGGUF_FILE={active}\nOLLAMA_PORT=8080\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
+        return install_dir, models_dir
+
+    def test_split_delete_clears_status_naming_deleted_part(self, tmp_path, monkeypatch):
+        install_dir, models_dir = self._setup(tmp_path, monkeypatch)
+        parts = ["split-00001-of-00002.gguf", "split-00002-of-00002.gguf"]
+        for part in parts:
+            (models_dir / part).write_bytes(b"model part")
+        (install_dir / "config" / "model-library.json").write_text(
+            json.dumps({"models": [{
+                "gguf_file": parts[0],
+                "gguf_parts": [
+                    {"file": part, "url": f"https://example.test/{part}"}
+                    for part in parts
+                ],
+            }]}),
+            encoding="utf-8",
+        )
+        status_path = install_dir / "data" / "model-download-status.json"
+        status_path.write_text(
+            json.dumps({
+                "status": "complete",
+                "model": f"{parts[1]} (part 2/2)",
+                "bytesDownloaded": 10,
+                "bytesTotal": 10,
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_mod, "_live_runtime_has_model", lambda _env, _model: False)
+        handler = _FakeHandler(json.dumps({"gguf_file": parts[0]}).encode("utf-8"))
+
+        _mod.AgentHandler._handle_model_delete(handler)
+
+        assert handler.response_code == 200
+        assert all(not (models_dir / part).exists() for part in parts)
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        assert status["status"] == "idle"
+        assert status["model"] == ""
+        assert not any(part in json.dumps(status) for part in parts)
+
+    def test_delete_refuses_persisted_active_model_without_touching_status(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir, models_dir = self._setup(
+            tmp_path,
+            monkeypatch,
+            active="active.gguf",
+        )
+        target = models_dir / "active.gguf"
+        target.write_bytes(b"active")
+        status_path = install_dir / "data" / "model-download-status.json"
+        original_status = json.dumps({"status": "complete", "model": "active.gguf"})
+        status_path.write_text(original_status, encoding="utf-8")
+        monkeypatch.setattr(
+            _mod,
+            "_live_runtime_has_model",
+            lambda *_args: pytest.fail("persisted active identity should refuse first"),
+        )
+        handler = _FakeHandler(json.dumps({"gguf_file": "active.gguf"}).encode("utf-8"))
+
+        _mod.AgentHandler._handle_model_delete(handler)
+
+        assert handler.response_code == 409
+        assert target.exists()
+        assert status_path.read_text(encoding="utf-8") == original_status
+
+    def test_delete_refuses_model_reported_active_only_by_live_runtime(
+        self, tmp_path, monkeypatch,
+    ):
+        _install_dir, models_dir = self._setup(tmp_path, monkeypatch)
+        target = models_dir / "live-active.gguf"
+        target.write_bytes(b"active")
+        monkeypatch.setattr(_mod, "_live_runtime_has_model", lambda _env, _model: True)
+        handler = _FakeHandler(
+            json.dumps({"gguf_file": "live-active.gguf"}).encode("utf-8")
+        )
+
+        _mod.AgentHandler._handle_model_delete(handler)
+
+        assert handler.response_code == 409
+        assert "live runtime" in handler.parse_response()["error"]
+        assert target.exists()
+
+
 class TestModelDownloadFileIntegrity:
 
     class _NoCancel:
@@ -3219,15 +6869,23 @@ class TestModelDownloadFileIntegrity:
         def wait(self, timeout=None):
             return False
 
-    def _setup_env(self, tmp_path, monkeypatch, library_models=None):
+    def _setup_env(
+        self,
+        tmp_path,
+        monkeypatch,
+        library_models=None,
+        expected_payload=b"valid gguf bytes",
+    ):
         install_dir = tmp_path / "install"
         (install_dir / "config").mkdir(parents=True)
         (install_dir / "data" / "models").mkdir(parents=True)
-        models = library_models or [{
-            "gguf_file": "test-model.gguf",
-            "gguf_url": "https://example.com/test-model.gguf",
-            "gguf_sha256": "",
-        }]
+        models = library_models
+        if models is None:
+            models = [{
+                "gguf_file": "test-model.gguf",
+                "gguf_url": "https://example.com/test-model.gguf",
+                "gguf_sha256": hashlib.sha256(expected_payload).hexdigest(),
+            }]
         (install_dir / "config" / "model-library.json").write_text(
             json.dumps({"models": models}),
             encoding="utf-8",
@@ -3236,7 +6894,9 @@ class TestModelDownloadFileIntegrity:
         monkeypatch.setattr(_mod, "AGENT_API_KEY", "test-key")
         monkeypatch.setattr(_mod, "_model_download_thread", None)
         monkeypatch.setattr(_mod, "_model_download_proc", None)
+        monkeypatch.setattr(_mod, "_model_download_cancelable", False)
         monkeypatch.setattr(_mod, "_model_download_cancel", self._NoCancel())
+        monkeypatch.setenv("ODS_MODEL_DOWNLOAD_ALLOWED_HOSTS", "huggingface.co,example.com")
         monkeypatch.setattr(
             _mod.subprocess,
             "run",
@@ -3271,11 +6931,94 @@ class TestModelDownloadFileIntegrity:
                 self.returncode = 0
                 return 0
 
+            def communicate(self, timeout=None):
+                self.wait(timeout=timeout)
+                return "", ""
+
             def kill(self):
                 self.returncode = -9
 
         monkeypatch.setattr(_mod.subprocess, "Popen", FakeProc)
         return outputs
+
+    @pytest.mark.parametrize(
+        ("url", "expected_error"),
+        [
+            (
+                "http://huggingface.co/org/repo/resolve/main/test-model.gguf",
+                "must use HTTPS",
+            ),
+            (
+                "https://models.example.com/test-model.gguf",
+                "host 'models.example.com' is not allowed",
+            ),
+        ],
+    )
+    def test_unsafe_artifact_url_is_rejected_before_download(
+        self,
+        tmp_path,
+        monkeypatch,
+        url,
+        expected_error,
+    ):
+        model = {
+            "gguf_file": "unsafe-model.gguf",
+            "gguf_url": url,
+            "gguf_sha256": "a" * 64,
+        }
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[model],
+        )
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "run",
+            lambda *_args, **_kwargs: pytest.fail("HEAD request must not start"),
+        )
+        monkeypatch.setattr(
+            _mod.subprocess,
+            "Popen",
+            lambda *_args, **_kwargs: pytest.fail("curl download must not start"),
+        )
+
+        handler = _FakeHandler(json.dumps(model).encode("utf-8"))
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        status = json.loads(
+            (install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8")
+        )
+        assert status["status"] == "failed"
+        assert expected_error in status["error"]
+
+    def test_artifact_url_policy_defaults_to_hugging_face_and_allows_env_override(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        install_dir = tmp_path / "install"
+        install_dir.mkdir()
+        monkeypatch.setattr(_mod, "INSTALL_DIR", install_dir)
+        monkeypatch.delenv("ODS_MODEL_DOWNLOAD_ALLOWED_HOSTS", raising=False)
+
+        assert _mod._model_download_url_error(
+            "https://huggingface.co/org/repo/resolve/main/model.gguf"
+        ) == ""
+        assert "not allowed" in _mod._model_download_url_error(
+            "https://models.example.com/model.gguf"
+        )
+
+        (install_dir / ".env").write_text(
+            "ODS_MODEL_DOWNLOAD_ALLOWED_HOSTS=models.example.com\n",
+            encoding="utf-8",
+        )
+        assert _mod._model_download_url_error(
+            "https://models.example.com/model.gguf"
+        ) == ""
 
     def test_empty_existing_model_is_redownloaded(self, tmp_path, monkeypatch):
         install_dir = self._setup_env(tmp_path, monkeypatch)
@@ -3295,7 +7038,11 @@ class TestModelDownloadFileIntegrity:
         assert status["status"] == "complete"
 
     def test_existing_model_clears_stale_downloading_status(self, tmp_path, monkeypatch):
-        install_dir = self._setup_env(tmp_path, monkeypatch)
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            expected_payload=b"already here",
+        )
         model_path = install_dir / "data" / "models" / "test-model.gguf"
         model_path.write_bytes(b"already here")
         status_path = install_dir / "data" / "model-download-status.json"
@@ -3313,6 +7060,153 @@ class TestModelDownloadFileIntegrity:
         assert status["status"] == "complete"
         assert status["model"] == "test-model.gguf"
 
+    def test_status_marks_dead_active_download_failed(self, tmp_path, monkeypatch):
+        install_dir = self._setup_env(tmp_path, monkeypatch)
+        status_path = install_dir / "data" / "model-download-status.json"
+        status_path.write_text(
+            json.dumps({
+                "status": "downloading",
+                "model": "test-model.gguf",
+                "bytesDownloaded": 0,
+                "bytesTotal": 123456,
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_mod, "_model_download_thread", None)
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+        _mod._model_status_verify_thread.join(timeout=2)
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        body = handler.parse_response()
+        assert body["status"] == "failed"
+        assert body["model"] == "test-model.gguf"
+        assert "not running" in body["error"]
+        persisted = json.loads(status_path.read_text(encoding="utf-8"))
+        assert persisted["status"] == "failed"
+
+    def test_model_status_schedules_stale_bootstrap_route_proof_without_inline_warmup(
+        self, tmp_path, monkeypatch,
+    ):
+        bootstrap_model = {
+            "id": "qwen3.5-2b-q4",
+            "gguf_file": "Qwen3.5-2B-Q4_K_M.gguf",
+            "llm_model_name": "qwen3.5-2b-q4",
+            "ctx_size": 65536,
+        }
+        full_model = {
+            "id": "qwen3-coder-next",
+            "gguf_file": "qwen3-coder-next-Q4_K_M.gguf",
+            "llm_model_name": "qwen3-coder-next",
+            "ctx_size": 131072,
+        }
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[bootstrap_model, full_model],
+        )
+        env_path = install_dir / ".env"
+        env_path.write_text(
+            "ODS_MODE=local\n"
+            "GPU_BACKEND=nvidia\n"
+            "GGUF_FILE=qwen3-coder-next-Q4_K_M.gguf\n"
+            "LLM_MODEL=qwen3-coder-next\n"
+            "CTX_SIZE=131072\n",
+            encoding="utf-8",
+        )
+        state_path = install_dir / "data" / "model-state.json"
+        _mod._switchboard_state.record_verified_route(
+            state_path,
+            catalog_id="qwen3.5-2b-q4",
+            runtime_model_id="Qwen3.5-2B-Q4_K_M.gguf",
+            backend_kind="llama-server",
+            endpoint_id="llama-server-default",
+            context_length=65536,
+            capabilities={
+                "chat": True,
+                "tools": False,
+                "vision": False,
+                "agentViable": True,
+            },
+            proof_identity="Qwen3.5-2B-Q4_K_M.gguf",
+        )
+        (install_dir / "data" / "bootstrap-status.json").write_text(
+            json.dumps({
+                "status": "complete",
+                "model": "qwen3-coder-next-Q4_K_M.gguf",
+            }),
+            encoding="utf-8",
+        )
+
+        readiness_calls = []
+
+        def readiness(*_args, **kwargs):
+            readiness_calls.append(kwargs)
+            return {
+                "identity": "qwen3-coder-next-Q4_K_M.gguf",
+                "contextLength": 131072,
+                "contextVerified": True,
+                "verifiedAt": "2026-07-21T00:00:00Z",
+            }
+
+        scheduled = []
+        monkeypatch.setattr(_mod, "_wait_for_model_readiness", readiness)
+        monkeypatch.setattr(
+            _mod,
+            "_schedule_initial_switchboard_verification",
+            lambda reason: scheduled.append(reason),
+        )
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response() == {"status": "idle"}
+        assert readiness_calls == []
+        assert scheduled == ["model-status"]
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        assert doc["active"]["catalogId"] == "qwen3.5-2b-q4"
+        assert doc["active"]["runtimeModelId"] == "Qwen3.5-2B-Q4_K_M.gguf"
+        assert doc["active"]["contextLength"] == 65536
+        assert doc["active"]["proof"] == {
+            "identity": "Qwen3.5-2B-Q4_K_M.gguf",
+            "completion": True,
+        }
+        assert doc["history"] == []
+
+    def test_model_status_schedules_route_proof_while_bootstrap_swap_is_verifying(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir = self._setup_env(tmp_path, monkeypatch)
+        (install_dir / "data" / "bootstrap-status.json").write_text(
+            json.dumps({
+                "status": "swapping",
+                "model": "test-model.gguf",
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_switchboard_state_needs_current_env_verification",
+            lambda _path: True,
+        )
+        scheduled = []
+        monkeypatch.setattr(
+            _mod,
+            "_schedule_initial_switchboard_verification",
+            lambda reason: scheduled.append(reason),
+        )
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response() == {"status": "idle"}
+        assert scheduled == ["model-status"]
+
     def test_empty_finished_download_is_failed_not_complete(self, tmp_path, monkeypatch):
         install_dir = self._setup_env(tmp_path, monkeypatch)
         self._patch_curl_download(monkeypatch, b"")
@@ -3328,17 +7222,216 @@ class TestModelDownloadFileIntegrity:
         assert status["status"] == "failed"
         assert "missing or empty" in status["error"]
 
+    def test_curl_failure_status_includes_stderr(self, tmp_path, monkeypatch):
+        install_dir = self._setup_env(tmp_path, monkeypatch)
+
+        class FailingProc:
+            def __init__(self, cmd, *args, **kwargs):
+                self.returncode = None
+
+            def communicate(self, timeout=None):
+                self.returncode = 22
+                return "", "curl: (22) The requested URL returned error: 403"
+
+            def wait(self, timeout=None):
+                self.returncode = 22
+                return 22
+
+            def kill(self):
+                self.returncode = -9
+
+        monkeypatch.setattr(_mod.subprocess, "Popen", FailingProc)
+
+        handler = _FakeHandler(self._body())
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        status = json.loads((install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8"))
+        assert status["status"] == "failed"
+        assert "curl exited with code 22" in status["error"]
+        assert "requested URL returned error: 403" in status["error"]
+
+    def test_huggingface_resolve_download_falls_back_to_hub_client(self, tmp_path, monkeypatch):
+        payload = b"downloaded through hf hub"
+        model = {
+            "gguf_file": "hf-model.gguf",
+            "gguf_url": "https://huggingface.co/org/model-GGUF/resolve/main/subdir/hf-model.gguf",
+            "gguf_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[model],
+            expected_payload=payload,
+        )
+        calls = []
+
+        class FallbackProc:
+            def __init__(self, cmd, *args, **kwargs):
+                self.cmd = cmd
+                self.returncode = None
+                calls.append(cmd)
+
+            def communicate(self, timeout=None):
+                if self.cmd and self.cmd[0] == "curl":
+                    self.returncode = 22
+                    return "", "curl: (22) The requested URL returned error: 403"
+                dest = Path(self.cmd[6])
+                dest.write_bytes(payload)
+                self.returncode = 0
+                return "", ""
+
+            def wait(self, timeout=None):
+                return self.returncode if self.returncode is not None else 0
+
+            def kill(self):
+                self.returncode = -9
+
+        monkeypatch.setattr(_mod.subprocess, "Popen", FallbackProc)
+
+        handler = _FakeHandler(json.dumps({
+            "gguf_file": model["gguf_file"],
+            "gguf_url": model["gguf_url"],
+        }).encode("utf-8"))
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        assert (install_dir / "data" / "models" / "hf-model.gguf").read_bytes() == payload
+        assert any(cmd and cmd[0] == "curl" for cmd in calls)
+        assert any(cmd and cmd[0] == sys.executable for cmd in calls)
+        status = json.loads((install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8"))
+        assert status["status"] == "complete"
+
+    def test_huggingface_fallback_reports_active_status(self, tmp_path, monkeypatch):
+        payload = b"downloaded through hf hub"
+        model = {
+            "gguf_file": "hf-model.gguf",
+            "gguf_url": "https://huggingface.co/org/model-GGUF/resolve/main/subdir/hf-model.gguf",
+            "gguf_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[model],
+            expected_payload=payload,
+        )
+        (install_dir / ".env").write_text(
+            "HF_TOKEN=hf_persisted_read_token\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HF_HUB_ETAG_TIMEOUT", raising=False)
+        monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
+        child_envs = []
+        status_path = install_dir / "data" / "model-download-status.json"
+        part_tmp = install_dir / "data" / "models" / "hf-model.gguf.part"
+
+        class HubProc:
+            def __init__(self, cmd, *args, **kwargs):
+                self.cmd = cmd
+                self.returncode = None
+                child_envs.append(kwargs.get("env", {}))
+
+            def communicate(self, timeout=None):
+                deadline = time.time() + 2
+                while time.time() < deadline and not status_path.exists():
+                    time.sleep(0.01)
+                dest = Path(self.cmd[6])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                self.returncode = 0
+                return "", ""
+
+            def wait(self, timeout=None):
+                return self.returncode if self.returncode is not None else 0
+
+            def kill(self):
+                self.returncode = -9
+
+        monkeypatch.setattr(_mod.subprocess, "Popen", HubProc)
+
+        ok, error = _mod._download_huggingface_artifact(
+            model["gguf_url"],
+            part_tmp,
+            self._NoCancel(),
+            status_path=status_path,
+            status_label=model["gguf_file"],
+            part_total=len(payload),
+            status_error="Retry 1/3: curl exited with code 35",
+        )
+
+        assert ok is True
+        assert error == ""
+        assert child_envs[0]["HF_HUB_ETAG_TIMEOUT"] == "30"
+        assert child_envs[0]["HF_HUB_DOWNLOAD_TIMEOUT"] == "30"
+        assert child_envs[0]["HF_TOKEN"] == "hf_persisted_read_token"
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        assert status["status"] == "downloading"
+        assert status["model"] == "hf-model.gguf"
+        assert status["bytesTotal"] == len(payload)
+        assert "curl exited with code 35" in status["error"]
+        assert "Hugging Face Hub fallback active" in status["error"]
+
+    def test_huggingface_fallback_timeout_is_bounded(self, tmp_path, monkeypatch):
+        model = {
+            "gguf_file": "hf-model.gguf",
+            "gguf_url": "https://huggingface.co/org/model-GGUF/resolve/main/subdir/hf-model.gguf",
+            "gguf_sha256": hashlib.sha256(b"payload").hexdigest(),
+        }
+        install_dir = self._setup_env(tmp_path, monkeypatch, library_models=[model])
+        monkeypatch.setenv("ODS_HF_HUB_FALLBACK_TIMEOUT_SECONDS", "1")
+        part_tmp = install_dir / "data" / "models" / "hf-model.gguf.part"
+        timeouts = []
+
+        class HangingHubProc:
+            def __init__(self, cmd, *args, **kwargs):
+                self.cmd = cmd
+                self.returncode = None
+                self.killed = False
+
+            def communicate(self, timeout=None):
+                timeouts.append(timeout)
+                if self.killed:
+                    self.returncode = -9
+                    return "", ""
+                raise subprocess.TimeoutExpired(self.cmd, timeout)
+
+            def wait(self, timeout=None):
+                return self.returncode if self.returncode is not None else -9
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+        monkeypatch.setattr(_mod.subprocess, "Popen", HangingHubProc)
+
+        ok, error = _mod._download_huggingface_artifact(
+            model["gguf_url"],
+            part_tmp,
+            self._NoCancel(),
+        )
+
+        assert ok is False
+        assert timeouts[0] == 30
+        assert "Hugging Face Hub fallback timed out after 30s" in error
+
     def test_split_download_skips_existing_non_empty_parts(self, tmp_path, monkeypatch):
         parts = [
             {
                 "file": "split-model-00001-of-00002.gguf",
                 "url": "https://example.com/split-model-00001-of-00002.gguf",
-                "sha256": "",
+                "sha256": hashlib.sha256(b"existing first part").hexdigest(),
             },
             {
                 "file": "split-model-00002-of-00002.gguf",
                 "url": "https://example.com/split-model-00002-of-00002.gguf",
-                "sha256": "",
+                "sha256": hashlib.sha256(b"downloaded second part").hexdigest(),
             },
         ]
         install_dir = self._setup_env(
@@ -3370,3 +7463,681 @@ class TestModelDownloadFileIntegrity:
         assert (models_dir / "split-model-00002-of-00002.gguf").read_bytes() == b"downloaded second part"
         status = json.loads((install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8"))
         assert status["status"] == "complete"
+
+    def test_exact_catalog_size_is_enforced_without_checksum(self, tmp_path):
+        model_path = tmp_path / "sized-model.gguf"
+        model_path.write_bytes(b"five!")
+
+        assert _mod._verify_model_artifact(
+            model_path,
+            {"size_bytes": 5, "sha256": ""},
+        ) == (True, "")
+        valid, reason = _mod._verify_model_artifact(
+            model_path,
+            {"size_bytes": 4, "sha256": ""},
+        )
+        assert valid is False
+        assert "size mismatch" in reason
+
+    def test_verified_model_artifact_reuses_unchanged_integrity_proof(
+        self, tmp_path, monkeypatch,
+    ):
+        payload = b"catalog verified model"
+        model_path = tmp_path / "cached-model.gguf"
+        model_path.write_bytes(payload)
+        artifact = {
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+        assert _mod._verify_model_artifact(model_path, artifact) == (True, "")
+
+        def unexpected_hash():
+            raise AssertionError("unchanged artifact should reuse its integrity proof")
+
+        monkeypatch.setattr(_mod.hashlib, "sha256", unexpected_hash)
+        assert _mod._verify_model_artifact(model_path, artifact) == (True, "")
+
+    def test_verified_model_artifact_cache_rejects_same_size_tampering(
+        self, tmp_path,
+    ):
+        payload = b"catalog model A"
+        replacement = b"catalog model B"
+        assert len(payload) == len(replacement)
+        model_path = tmp_path / "tampered-model.gguf"
+        model_path.write_bytes(payload)
+        artifact = {
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+        assert _mod._verify_model_artifact(model_path, artifact) == (True, "")
+        model_path.write_bytes(replacement)
+
+        valid, reason = _mod._verify_model_artifact(model_path, artifact)
+        assert valid is False
+        assert "SHA256 mismatch" in reason
+
+    def test_stale_split_status_rejects_missing_second_part(self, tmp_path, monkeypatch):
+        first_payload = b"verified first part"
+        second_payload = b"verified second part"
+        parts = [
+            {
+                "file": "split-00001-of-00002.gguf",
+                "url": "https://example.com/split-00001-of-00002.gguf",
+                "sha256": hashlib.sha256(first_payload).hexdigest(),
+            },
+            {
+                "file": "split-00002-of-00002.gguf",
+                "url": "https://example.com/split-00002-of-00002.gguf",
+                "sha256": hashlib.sha256(second_payload).hexdigest(),
+            },
+        ]
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[{
+                "gguf_file": parts[0]["file"],
+                "gguf_parts": parts,
+            }],
+        )
+        (install_dir / "data" / "models" / parts[0]["file"]).write_bytes(first_payload)
+        status_path = install_dir / "data" / "model-download-status.json"
+        status_path.write_text(
+            json.dumps({
+                "status": "verifying",
+                "model": f"{parts[0]['file']} (part 1/2)",
+                "bytesDownloaded": len(first_payload),
+                "bytesTotal": len(first_payload),
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_mod, "_model_download_thread", None)
+
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+        _mod._model_status_verify_thread.join(timeout=2)
+        handler = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(handler)
+
+        assert handler.response_code == 200
+        response = handler.parse_response()
+        assert response["status"] == "failed"
+        assert parts[1]["file"] in response["error"]
+        assert "missing" in response["error"]
+
+    def test_stale_status_verification_is_background_single_flight(
+        self, tmp_path, monkeypatch,
+    ):
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            expected_payload=b"already downloaded",
+        )
+        model_path = install_dir / "data" / "models" / "test-model.gguf"
+        model_path.write_bytes(b"already downloaded")
+        status_path = install_dir / "data" / "model-download-status.json"
+        status_path.write_text(
+            json.dumps({
+                "status": "downloading",
+                "model": "test-model.gguf",
+                "bytesDownloaded": model_path.stat().st_size,
+                "bytesTotal": model_path.stat().st_size,
+            }),
+            encoding="utf-8",
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        verification_calls = []
+
+        def blocking_verify(*_args, **_kwargs):
+            verification_calls.append(True)
+            entered.set()
+            assert release.wait(timeout=2)
+            return True, ""
+
+        monkeypatch.setattr(_mod, "_verify_model_manifest", blocking_verify)
+
+        first = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(first)
+        assert first.response_code == 200
+        assert first.parse_response()["status"] == "verifying"
+        assert entered.wait(timeout=2)
+
+        second = _FakeHandler(b"")
+        _mod.AgentHandler._handle_model_status(second)
+        assert second.response_code == 200
+        assert second.parse_response()["status"] == "verifying"
+        assert len(verification_calls) == 1
+
+        release.set()
+        _mod._model_status_verify_thread.join(timeout=2)
+        assert not _mod._model_status_verify_thread.is_alive()
+        assert json.loads(status_path.read_text(encoding="utf-8"))["status"] == "complete"
+
+    def test_corrupt_existing_single_file_is_replaced_before_reuse(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        valid_payload = b"catalog verified single file"
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            expected_payload=valid_payload,
+        )
+        calls = self._patch_curl_download(monkeypatch, valid_payload)
+        model_path = install_dir / "data" / "models" / "test-model.gguf"
+        model_path.write_bytes(b"corrupt but non-empty")
+
+        handler = _FakeHandler(self._body())
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        assert calls == ["test-model.gguf.part"]
+        assert model_path.read_bytes() == valid_payload
+        status = json.loads(
+            (install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8")
+        )
+        assert status["status"] == "complete"
+
+    def test_corrupt_existing_split_part_is_replaced_without_redownloading_valid_part(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        first_payload = b"preexisting verified part"
+        second_payload = b"replacement verified part"
+        parts = [
+            {
+                "file": "split-00001-of-00002.gguf",
+                "url": "https://example.com/split-00001-of-00002.gguf",
+                "sha256": hashlib.sha256(first_payload).hexdigest(),
+            },
+            {
+                "file": "split-00002-of-00002.gguf",
+                "url": "https://example.com/split-00002-of-00002.gguf",
+                "sha256": hashlib.sha256(second_payload).hexdigest(),
+            },
+        ]
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[{
+                "gguf_file": parts[0]["file"],
+                "gguf_parts": parts,
+            }],
+        )
+        calls = self._patch_curl_download(monkeypatch, second_payload)
+        models_dir = install_dir / "data" / "models"
+        (models_dir / parts[0]["file"]).write_bytes(first_payload)
+        (models_dir / parts[1]["file"]).write_bytes(b"corrupt but non-empty")
+
+        handler = _FakeHandler(json.dumps({
+            "gguf_file": parts[0]["file"],
+            "gguf_parts": parts,
+        }).encode("utf-8"))
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        assert calls == [f"{parts[1]['file']}.part"]
+        assert (models_dir / parts[0]["file"]).read_bytes() == first_payload
+        assert (models_dir / parts[1]["file"]).read_bytes() == second_payload
+
+    def test_cancelled_split_download_removes_job_files_but_preserves_verified_parts(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        payloads = [b"preexisting valid", b"created by this job", b"expected final"]
+        parts = [
+            {
+                "file": f"split-0000{index + 1}-of-00003.gguf",
+                "url": f"https://example.com/split-{index + 1}.gguf",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+            for index, payload in enumerate(payloads)
+        ]
+        install_dir = self._setup_env(
+            tmp_path,
+            monkeypatch,
+            library_models=[{
+                "gguf_file": parts[0]["file"],
+                "gguf_parts": parts,
+            }],
+        )
+        cancel_event = _mod.threading.Event()
+        monkeypatch.setattr(_mod, "_model_download_cancel", cancel_event)
+        models_dir = install_dir / "data" / "models"
+        preexisting = models_dir / parts[0]["file"]
+        preexisting.write_bytes(payloads[0])
+        popen_outputs = []
+
+        class CancellingProc:
+            def __init__(self, cmd, *args, **kwargs):
+                self.output = Path(cmd[cmd.index("-o") + 1])
+                self.returncode = None
+                popen_outputs.append(self.output)
+
+            def wait(self, timeout=None):
+                if len(popen_outputs) == 1:
+                    self.output.write_bytes(payloads[1])
+                    self.returncode = 0
+                else:
+                    self.output.write_bytes(b"partial third part")
+                    cancel_event.set()
+                    self.returncode = -9
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                self.wait(timeout=timeout)
+                return "", ""
+
+            def kill(self):
+                self.returncode = -9
+
+        monkeypatch.setattr(_mod.subprocess, "Popen", CancellingProc)
+        handler = _FakeHandler(json.dumps({
+            "gguf_file": parts[0]["file"],
+            "gguf_parts": parts,
+        }).encode("utf-8"))
+
+        _mod.AgentHandler._handle_model_download(handler)
+
+        assert handler.response_code == 200
+        assert handler.parse_response()["status"] == "started"
+        _mod._model_download_thread.join(timeout=2)
+        assert not _mod._model_download_thread.is_alive()
+        assert preexisting.read_bytes() == payloads[0]
+        assert not (models_dir / parts[1]["file"]).exists()
+        assert not (models_dir / parts[2]["file"]).exists()
+        assert not (models_dir / f"{parts[1]['file']}.part").exists()
+        assert not (models_dir / f"{parts[2]['file']}.part").exists()
+        status = json.loads(
+            (install_dir / "data" / "model-download-status.json").read_text(encoding="utf-8")
+        )
+        assert status["status"] == "cancelled"
+
+def test_read_json_body_rejects_non_object():
+    """A syntactically-valid but non-object JSON body ([]) must be rejected with
+    400, not returned as a list — every caller immediately does body.get(...),
+    which would raise AttributeError and drop the connection."""
+    handler = _FakeHandler(b"[]")
+    assert _mod.read_json_body(handler) is None
+    assert handler.response_code == 400
+
+
+def test_read_json_body_accepts_object():
+    handler = _FakeHandler(b'{"a": 1}')
+    assert _mod.read_json_body(handler) == {"a": 1}
+
+
+class TestWindowsObservability:
+
+    def test_adapter_selection_prefers_configured_discrete_amd(self, monkeypatch):
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        adapters = [
+            {"name": "AMD Radeon Graphics", "vendor_id": 0x1002, "memory_total_mb": 512, "software": False},
+            {"name": "Microsoft Basic Render Driver", "vendor_id": 0x1414, "memory_total_mb": 0, "software": True},
+            {"name": "AMD Radeon RX 9070 XT", "vendor_id": 0x1002, "memory_total_mb": 16368, "software": False},
+        ]
+
+        selected = _mod._select_windows_gpu_adapters(adapters, "Radeon RX 9070 XT")
+
+        assert [item["name"] for item in selected] == ["AMD Radeon RX 9070 XT"]
+
+    def test_adapter_selection_supports_identical_multi_gpu(self, monkeypatch):
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "nvidia")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "2")
+        adapters = [
+            {"name": "NVIDIA RTX PRO 6000", "vendor_id": 0x10DE, "memory_total_mb": 97887, "software": False},
+            {"name": "NVIDIA RTX PRO 6000", "vendor_id": 0x10DE, "memory_total_mb": 97887, "software": False},
+        ]
+
+        selected = _mod._select_windows_gpu_adapters(adapters, "RTX PRO 6000 \u00d7 2")
+
+        assert len(selected) == 2
+
+    def test_adapter_selection_infers_all_discrete_amd_without_persisted_count(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        adapters = [
+            {"name": "AMD Radeon RX 7900 XTX", "vendor_id": 0x1002, "memory_total_mb": 24560, "software": False},
+            {"name": "AMD Radeon RX 7900 XTX", "vendor_id": 0x1002, "memory_total_mb": 24560, "software": False},
+        ]
+
+        assert len(_mod._select_windows_gpu_adapters(adapters)) == 2
+
+    def test_adapter_selection_does_not_collapse_configured_dual_amd_without_count(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        adapters = [
+            {"name": "AMD Radeon RX 7900 XTX", "vendor_id": 0x1002, "memory_total_mb": 24560, "software": False},
+            {"name": "AMD Radeon RX 7800 XT", "vendor_id": 0x1002, "memory_total_mb": 16368, "software": False},
+        ]
+
+        selected = _mod._select_windows_gpu_adapters(adapters, "AMD Radeon RX 7900 XTX")
+
+        assert [item["name"] for item in selected] == [
+            "AMD Radeon RX 7900 XTX", "AMD Radeon RX 7800 XT",
+        ]
+
+    def test_adapter_selection_excludes_integrated_amd_when_discrete_exists(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        adapters = [
+            {"name": "AMD Radeon Graphics", "vendor_id": 0x1002, "memory_total_mb": 512, "software": False},
+            {"name": "AMD Radeon RX 9070 XT", "vendor_id": 0x1002, "memory_total_mb": 16368, "software": False},
+        ]
+
+        selected = _mod._select_windows_gpu_adapters(adapters)
+
+        assert [item["name"] for item in selected] == ["AMD Radeon RX 9070 XT"]
+
+    def test_windows_gpu_metrics_are_bounded_and_cached(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        monkeypatch.setattr(_mod, "GPU_COUNT", "1")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text("HOST_GPU_NAME=AMD Radeon RX 9070 XT\n")
+        monkeypatch.setattr(_mod, "_windows_gpu_metrics_cache", (0.0, None))
+        monkeypatch.setattr(_mod, "_windows_dxgi_adapters_cache", (0.0, []))
+        monkeypatch.setattr(_mod, "_windows_dxgi_adapters", lambda: [{
+            "name": "AMD Radeon RX 9070 XT", "vendor_id": 0x1002,
+            "memory_total_mb": 16368, "luid_high": 1, "luid_low": 2,
+            "shared_memory_total_mb": 16384,
+            "software": False,
+        }])
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(args[0])
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"adapters": [{
+                    "prefix": "luid_0x00000001_0x00000002",
+                    "utilization_percent": 140,
+                    "utilization_available": True,
+                    "dedicated_used_bytes": 99 * 1024**3,
+                    "shared_used_bytes": 0,
+                    "memory_usage_available": True,
+                }]}),
+                stderr="",
+            )
+
+        monkeypatch.setattr(_mod.subprocess, "run", run)
+
+        first = _mod._windows_gpu_metrics()
+        second = _mod._windows_gpu_metrics()
+
+        assert first == second
+        assert first["utilization_percent"] == 100
+        assert first["memory_used_mb"] == first["memory_total_mb"]
+        assert first["temperature_available"] is False
+        assert first["gpus"][0]["uuid"] == "luid-00000001-00000002"
+        assert len(calls) == 1
+
+    def test_windows_unified_gpu_uses_shared_memory_and_system_ram(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "GPU_BACKEND", "amd")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text("SYSTEM_RAM_GB=128\n")
+        monkeypatch.setattr(_mod, "_windows_gpu_metrics_cache", (0.0, None))
+        monkeypatch.setattr(_mod, "_windows_dxgi_adapters_cache", (0.0, []))
+        monkeypatch.setattr(_mod, "_windows_dxgi_adapters", lambda: [{
+            "name": "AMD Radeon 8060S Graphics", "vendor_id": 0x1002,
+            "memory_total_mb": 2048, "shared_memory_total_mb": 65536,
+            "luid_high": 3, "luid_low": 4, "software": False,
+        }])
+        monkeypatch.setattr(_mod.subprocess, "run", lambda *args, **kwargs: types.SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"adapters": [{
+                "prefix": "luid_0x00000003_0x00000004",
+                "utilization_percent": 61,
+                "utilization_available": True,
+                "dedicated_used_bytes": 1024 * 1024**2,
+                "shared_used_bytes": 8 * 1024**3,
+                "memory_usage_available": True,
+            }]}),
+            stderr="",
+        ))
+
+        payload = _mod._windows_gpu_metrics()
+
+        assert payload["memory_type"] == "unified"
+        assert payload["memory_total_mb"] == 96 * 1024
+        assert payload["memory_used_mb"] == 9 * 1024
+        assert payload["gpus"][0]["memory_type"] == "unified"
+
+    def test_windows_llm_health_survives_optional_stats_failure(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text("AMD_INFERENCE_PORT=99999\n")
+        monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+        requested = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"status":"ok","model_loaded":"test"}'
+
+        def urlopen(url, timeout):
+            requested_url = url.full_url if hasattr(url, "full_url") else str(url)
+            requested.append(requested_url)
+            if requested_url.endswith("/stats"):
+                raise _mod.urllib_error.URLError("not supported")
+            return Response()
+
+        monkeypatch.setattr(_mod.urllib_request, "urlopen", urlopen)
+
+        payload = _mod._windows_llm_status()
+
+        assert payload["health"]["status"] == "ok"
+        assert payload["stats"] is None
+        assert requested[0] == "http://127.0.0.1:8080/api/v1/health"
+
+    def test_windows_llm_status_redacts_runtime_paths(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text(
+            "AMD_INFERENCE_PORT=8080\nLEMONADE_API_KEY=secret-key\n"
+        )
+        monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+        auth_headers = []
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size=-1):
+                return json.dumps(self.payload).encode("utf-8")
+
+        def urlopen(url, timeout):
+            requested_url = url.full_url if hasattr(url, "full_url") else str(url)
+            auth_headers.append(url.get_header("Authorization"))
+            if requested_url.endswith("/health"):
+                return Response({
+                    "status": "ok", "version": "10.0.0",
+                    "model_loaded": r"C:\Users\private\model.gguf",
+                    "all_models_loaded": [{"checkpoint": r"C:\Users\private\model.gguf", "last_use": 123}],
+                })
+            return Response({"output_tokens": 7, "tokens_per_second": 188.49})
+
+        monkeypatch.setattr(_mod.urllib_request, "urlopen", urlopen)
+
+        payload = _mod._windows_llm_status()
+
+        assert payload["health"] == {
+            "status": "ok", "version": "10.0.0", "model_loaded": "model.gguf",
+        }
+        assert set(payload["stats"]) == {
+            "time_to_first_token", "tokens_per_second", "input_tokens",
+            "output_tokens", "prompt_tokens",
+        }
+        assert "private" not in json.dumps(payload)
+        assert auth_headers == ["Bearer secret-key", "Bearer secret-key"]
+
+    def test_windows_llm_stats_exclude_unrelated_health_fields(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text("AMD_INFERENCE_PORT=8080\n")
+        health_counter = iter((1, 2))
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size=-1):
+                return json.dumps(self.payload).encode("utf-8")
+
+        def urlopen(url, timeout):
+            if url.full_url.endswith("/health"):
+                return Response({
+                    "status": "ok", "model_loaded": "model",
+                    "unrelated_health_counter": next(health_counter),
+                })
+            return Response({
+                "output_tokens": 7, "tokens_per_second": 42.0,
+                "last_use": "2026-07-20T22:00:00Z",
+            })
+
+        monkeypatch.setattr(_mod.urllib_request, "urlopen", urlopen)
+        monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+        first = _mod._windows_llm_status()
+        monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+        second = _mod._windows_llm_status()
+
+        assert first["stats"] == second["stats"]
+
+    def test_windows_llm_rejects_oversized_runtime_response(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_mod.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(_mod, "INSTALL_DIR", tmp_path)
+        (tmp_path / ".env").write_text("AMD_INFERENCE_PORT=8080\n")
+        monkeypatch.setattr(_mod, "_windows_llm_status_cache", (0.0, None))
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, size=-1):
+                return b"x" * size
+
+        monkeypatch.setattr(_mod.urllib_request, "urlopen", lambda *args, **kwargs: Response())
+
+        assert _mod._windows_llm_status() is None
+
+
+class TestDockerServiceHealthSnapshot:
+
+    def test_uses_compose_service_labels_and_caches_snapshot(self, monkeypatch):
+        monkeypatch.setattr(_mod, "_service_health_cache", (0.0, None))
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[1] == "ps":
+                return types.SimpleNamespace(returncode=0, stdout="ods-dashboard\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps([{
+                "Name": "/ods-dashboard",
+                "State": {"Status": "running", "Health": {"Status": "healthy"}},
+                "Config": {"Labels": {"com.docker.compose.service": "dashboard"}},
+            }]), stderr="")
+
+        monkeypatch.setattr(_mod.subprocess, "run", run)
+
+        first = _mod._docker_service_health_snapshot()
+        second = _mod._docker_service_health_snapshot()
+
+        assert first == second
+        assert first["containers"] == [{
+            "service_id": "dashboard",
+            "container_name": "ods-dashboard",
+            "state": "running",
+            "health": "healthy",
+        }]
+        assert len(calls) == 2
+
+
+class TestObservabilityWire:
+
+    def test_read_only_endpoints_require_auth_and_return_versioned_contracts(
+        self, monkeypatch,
+    ):
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+
+        monkeypatch.setattr(_mod, "AGENT_API_KEY", "wire-test-secret")
+        monkeypatch.setattr(_mod, "_windows_gpu_metrics", lambda: {
+            "schema_version": "ods.host-gpu-metrics.v1", "name": "GPU",
+        })
+        monkeypatch.setattr(_mod, "_windows_llm_status", lambda: {
+            "schema_version": "ods.host-llm-status.v1", "health": {"status": "ok"},
+        })
+        monkeypatch.setattr(_mod, "_docker_service_health_snapshot", lambda: {
+            "schema_version": "ods.host-service-health.v1", "containers": [],
+        })
+
+        server = HTTPServer(("127.0.0.1", 0), _mod.AgentHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/gpu/metrics", timeout=2)
+            assert denied.value.code == 401
+
+            expected = {
+                "/v1/gpu/metrics": "ods.host-gpu-metrics.v1",
+                "/v1/llm/status": "ods.host-llm-status.v1",
+                "/v1/service/health": "ods.host-service-health.v1",
+            }
+            for path, schema_version in expected.items():
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    headers={"Authorization": "Bearer wire-test-secret"},
+                )
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                assert response.status == 200
+                assert payload["schema_version"] == schema_version
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)

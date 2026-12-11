@@ -23,7 +23,7 @@ ComfyUI is GPU-only. The service definition is split by GPU vendor:
 | Backend | Compose file | Notes |
 |---------|-------------|-------|
 | NVIDIA (CUDA) | `compose.nvidia.yaml` | Requires NVIDIA Container Toolkit |
-| AMD (ROCm) | `compose.amd.yaml` | Targets gfx1151 (RX 9000 series); uses ROCm with flash attention |
+| AMD (ROCm) | `compose.amd.yaml` | Runs the detected GPU's native architecture; the bundled ROCm 7.2 torch wheel includes gfx1151 and gfx1201; uses flash attention |
 
 > **Apple Silicon:** ComfyUI is not currently configured for Apple Silicon (macOS ARM). Use the native ComfyUI application instead.
 
@@ -45,14 +45,22 @@ Environment variables (set in `.env`):
 | `./data/comfyui/output` | `/output` | Generated images output directory |
 | `./data/comfyui/input` | `/input` | Input images for img2img and inpainting |
 | `./data/comfyui/workflows` | `/workflows` | Workflow JSON templates (read-only) |
+| `./data/comfyui/user` | `/user` | Saved workflows and UI settings (persisted across recreates) |
+
+When upgrading an older NVIDIA container, export its saved workflows and settings
+before recreating it: files in the old container layer cannot be recovered by the
+new entrypoint. Startup preserves any existing image-side `user/` as
+`user.migration-backup` after copying missing files to the host mount; a copy failure
+stops startup and leaves the original directory intact.
 
 ### AMD
 
 | Host Path | Container Path | Purpose |
 |-----------|---------------|---------|
 | `./data/comfyui/ComfyUI` | `/opt/ComfyUI` | Full ComfyUI installation (models, outputs, custom nodes) |
+| `./data/comfyui/miopen` | `/root/.config/miopen` | Persists the MIOpen find database across container recreations |
 
-> **Note:** The AMD image uses a single volume containing the entire ComfyUI directory. Models go inside `./data/comfyui/ComfyUI/models/` rather than a separate `./data/comfyui/models/` mount.
+> **Note:** The AMD image keeps the entire ComfyUI directory in a single mount. Models go inside `./data/comfyui/ComfyUI/models/` rather than a separate `./data/comfyui/models/` mount. ODS leaves `HSA_OVERRIDE_GFX_VERSION` absent in this container so gfx1151 and gfx1201 both run their native kernels.
 
 ### Model Subdirectories (NVIDIA)
 
@@ -98,7 +106,7 @@ Place model files in the appropriate subdirectory under `./data/comfyui/models/`
 - `manifest.yaml` — Service metadata (port, health endpoint, GPU backends, features)
 - `compose.yaml` — Base stub (actual definition is in GPU overlays)
 - `compose.nvidia.yaml` — NVIDIA CUDA service definition
-- `compose.amd.yaml` — AMD ROCm service definition (gfx1151)
+- `compose.amd.yaml` — AMD ROCm service definition (native GPU architecture)
 - `startup.sh` — Entrypoint script: sets up model symlinks and launches ComfyUI server
 - `Dockerfile` — Container build definition (used by NVIDIA overlay)
 

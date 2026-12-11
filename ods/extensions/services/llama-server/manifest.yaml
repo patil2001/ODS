@@ -12,12 +12,12 @@ service:
   default_host: llama-server
   port: 8080
   external_port_env: OLLAMA_PORT
-  external_port_default: 8080
+  external_port_default: 11434
   health: /health
   ui_path: /
   health_timeout: 15
   type: docker
-  gpu_backends: [amd, nvidia]
+  gpu_backends: [cpu, amd, nvidia]
   category: core
   depends_on: []
 
@@ -36,7 +36,7 @@ features:
     launch:
       type: service
       service: open-webui
-    gpu_backends: [amd, nvidia]
+    gpu_backends: [cpu, amd, nvidia]
 
   - id: documents
     name: Document Q&A
@@ -54,4 +54,4 @@ features:
     launch:
       type: service
       service: open-webui
-    gpu_backends: [amd, nvidia]
+    gpu_backends: [cpu, amd, nvidia]

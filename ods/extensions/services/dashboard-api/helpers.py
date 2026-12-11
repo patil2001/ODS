@@ -3,11 +3,13 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import platform
 import re
 import shutil
 import socket
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -15,8 +17,11 @@ from typing import Optional
 import aiohttp
 import httpx
 
-from config import SERVICES, INSTALL_DIR, DATA_DIR, LLM_BACKEND, AGENT_URL, ODS_AGENT_KEY
+from config import SERVICES, INSTALL_DIR, DATA_DIR, LLM_BACKEND, read_live_env_value
+from env_values import parse_env_value
+from host_agent_client import AgentClientError, async_request_json as request_agent_json
 from models import ServiceStatus, DiskUsage, ModelInfo, BootstrapStatus
+from service_health_dns import ServiceHealthResolver
 
 
 class _DirSizeCache:
@@ -38,7 +43,15 @@ class _DirSizeCache:
         return value
 
     def set(self, path: Path, value: float):
-        self._store[str(path.resolve())] = (time.monotonic() + self._ttl, value)
+        now = time.monotonic()
+        expired_keys = [k for k, (expires_at, _) in self._store.items() if now > expires_at]
+        for k in expired_keys:
+            del self._store[k]
+        key = str(path.resolve())
+        if len(self._store) >= 1000 and key not in self._store:
+            oldest_key = next(iter(self._store))
+            del self._store[oldest_key]
+        self._store[key] = (now + self._ttl, value)
 
     def invalidate(self, path: Path) -> None:
         self._store.pop(str(path.resolve()), None)
@@ -60,6 +73,7 @@ logger = logging.getLogger(__name__)
 
 _aio_session: Optional[aiohttp.ClientSession] = None
 _aio_session_lock: Optional[asyncio.Lock] = None
+_health_resolver: Optional[ServiceHealthResolver] = None
 _HEALTH_TIMEOUT = aiohttp.ClientTimeout(total=30)
 # Short timeout for the catalog fan-out: one slow probe must not stall the
 # whole Extensions page (frontend aborts after 8 s).
@@ -75,16 +89,31 @@ def _get_aio_session_lock() -> asyncio.Lock:
 
 async def _get_aio_session() -> aiohttp.ClientSession:
     """Return (and lazily create) a module-level aiohttp session."""
-    global _aio_session
+    global _aio_session, _health_resolver
     if _aio_session is not None and not _aio_session.closed:
         return _aio_session
     async with _get_aio_session_lock():
         if _aio_session is None or _aio_session.closed:
+            if _health_resolver is not None:
+                await _health_resolver.close()
+            _health_resolver = ServiceHealthResolver()
             _aio_session = aiohttp.ClientSession(
                 timeout=_HEALTH_TIMEOUT,
-                connector=aiohttp.TCPConnector(family=socket.AF_INET),
+                connector=aiohttp.TCPConnector(family=socket.AF_INET, resolver=_health_resolver),
             )
     return _aio_session
+
+
+async def shutdown_service_health_client() -> None:
+    """Close health sockets and cancel queued resolver work at app shutdown."""
+    global _aio_session, _health_resolver, _aio_session_lock
+    if _aio_session is not None:
+        await _aio_session.close()
+        _aio_session = None
+    if _health_resolver is not None:
+        await _health_resolver.close()
+        _health_resolver = None
+    _aio_session_lock = None
 
 
 # Shared httpx client for llama-server requests (connection pooling)
@@ -110,6 +139,15 @@ async def _get_httpx_client() -> httpx.AsyncClient:
     return _httpx_client
 
 
+async def shutdown_llm_client() -> None:
+    """Close the pooled LLM client after application users have stopped."""
+    global _httpx_client, _httpx_client_lock
+    if _httpx_client is not None:
+        await _httpx_client.aclose()
+        _httpx_client = None
+    _httpx_client_lock = None
+
+
 def _service_status_from_config(service_id: str, config: dict, status: str) -> ServiceStatus:
     return ServiceStatus(
         id=service_id, name=config["name"], port=config["port"],
@@ -126,13 +164,8 @@ async def _check_tailscale_health(service_id: str, config: dict) -> ServiceStatu
     local install look degraded.
     """
     try:
-        client = await _get_httpx_client()
-        headers = {"Authorization": f"Bearer {ODS_AGENT_KEY}"} if ODS_AGENT_KEY else {}
-        resp = await client.get(f"{AGENT_URL}/v1/tailscale/status", headers=headers)
-        if resp.status_code >= 500:
-            return _service_status_from_config(service_id, config, "not_deployed")
-        payload = resp.json()
-    except (httpx.HTTPError, httpx.TimeoutException, ValueError, OSError):
+        payload = await request_agent_json("GET", "/v1/tailscale/status", timeout=5)
+    except AgentClientError:
         return _service_status_from_config(service_id, config, "not_deployed")
 
     if not payload.get("running"):
@@ -155,18 +188,14 @@ async def _check_host_systemd_health(service_id: str, config: dict) -> ServiceSt
     if port <= 0:
         return _service_status_from_config(service_id, config, "not_deployed")
 
-    headers = {"Authorization": f"Bearer {ODS_AGENT_KEY}"} if ODS_AGENT_KEY else {}
     try:
-        client = await _get_httpx_client()
-        resp = await client.get(
-            f"{AGENT_URL}/v1/host/port",
+        payload = await request_agent_json(
+            "GET",
+            "/v1/host/port",
             params={"host": "127.0.0.1", "port": port},
-            headers=headers,
+            timeout=5,
         )
-        if resp.status_code >= 400:
-            return _service_status_from_config(service_id, config, "down")
-        payload = resp.json()
-    except (httpx.HTTPError, httpx.TimeoutException, ValueError, OSError):
+    except AgentClientError:
         return _service_status_from_config(service_id, config, "down")
 
     status = "healthy" if payload.get("reachable") else "not_deployed"
@@ -184,41 +213,58 @@ async def _check_host_systemd_health(service_id: str, config: dict) -> ServiceSt
 
 _TOKEN_FILE = Path(DATA_DIR) / "token_counter.json"
 _PERF_FILE = Path(DATA_DIR) / "model_performance.json"
+MAX_SINGLE_REQUEST_TOKENS_PER_SECOND = 10_000.0
 _prev_tokens = {"count": 0, "time": 0.0, "tps": 0.0}
+_token_counter_lock = threading.Lock()
 
 
 def _update_lifetime_tokens(server_counter: float) -> int:
     """Accumulate tokens across server restarts using a persistent file."""
-    data = {"lifetime": 0, "last_server_counter": 0}
-    try:
-        if _TOKEN_FILE.exists():
-            data = json.loads(_TOKEN_FILE.read_text())
-    except (json.JSONDecodeError, OSError) as e:
-        logger.warning("Failed to read token counter file %s: %s", _TOKEN_FILE, e)
+    with _token_counter_lock:
+        data = _read_json_file(_TOKEN_FILE, {})
+        if not isinstance(data, dict):
+            data = {}
 
-    prev = data.get("last_server_counter", 0)
-    delta = server_counter if server_counter < prev else server_counter - prev
+        current = _non_negative_number(server_counter)
+        prev = _non_negative_number(data.get("last_server_counter"))
+        lifetime = _non_negative_number(data.get("lifetime"))
+        delta = current if current < prev else current - prev
 
-    data["lifetime"] = int(data.get("lifetime", 0) + delta)
-    data["last_server_counter"] = server_counter
-
-    try:
-        _TOKEN_FILE.write_text(json.dumps(data))
-    except OSError as e:
-        logger.warning("Failed to write token counter file %s: %s", _TOKEN_FILE, e)
-
-    return data["lifetime"]
+        data["lifetime"] = int(lifetime + delta)
+        data["last_server_counter"] = current
+        _write_json_file(_TOKEN_FILE, data)
+        return data["lifetime"]
 
 
 def _get_lifetime_tokens() -> int:
-    try:
-        return json.loads(_TOKEN_FILE.read_text()).get("lifetime", 0)
-    except (json.JSONDecodeError, OSError):
+    data = _read_json_file(_TOKEN_FILE, {})
+    if not isinstance(data, dict):
         return 0
+    return int(_non_negative_number(data.get("lifetime")))
+
+
+def _non_negative_number(value) -> float:
+    """Return a finite non-negative number for persisted/runtime counters."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number) or number < 0:
+        return 0.0
+    return number
 
 
 def _normalize_perf_key(value: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+
+
+def is_plausible_single_request_tps(value) -> bool:
+    """Validate interactive single-request decode throughput, not batched capacity."""
+    try:
+        tokens_per_second = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(tokens_per_second) and 0 < tokens_per_second <= MAX_SINGLE_REQUEST_TOKENS_PER_SECOND
 
 
 def _read_json_file(path: Path, default):
@@ -231,11 +277,28 @@ def _read_json_file(path: Path, default):
 
 
 def _write_json_file(path: Path, data) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        temporary.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        # Windows virus scanners and indexers can briefly retain a handle to
+        # the destination. Retry only that transient access-denied case; other
+        # filesystem failures remain fail-soft as before.
+        for attempt in range(4):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.025 * (2 ** attempt))
     except OSError as e:
         logger.debug("Failed to write JSON file %s: %s", path, e)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _performance_key(backend: str, gpu_name: str, model_name: str,
@@ -280,7 +343,8 @@ def record_model_performance(
         tps = float(tokens_per_second)
     except (TypeError, ValueError):
         return
-    if tps <= 0:
+    if not is_plausible_single_request_tps(tps):
+        logger.warning("Ignoring implausible single-request throughput sample: %s tok/s", tps)
         return
 
     data = _read_json_file(_PERF_FILE, {"schema_version": "ods.model-performance.v1", "samples": {}})
@@ -289,6 +353,9 @@ def record_model_performance(
     previous = samples.get(key, {})
     previous_avg = float(previous.get("tokens_per_second", tps))
     previous_count = int(previous.get("sample_count", 0))
+    if not is_plausible_single_request_tps(previous_avg):
+        previous_avg = tps
+        previous_count = 0
     avg = (previous_avg * 0.8) + (tps * 0.2) if previous_count else tps
     samples[key] = {
         "model": model_name,
@@ -351,6 +418,65 @@ async def get_llama_metrics(model_hint: Optional[str] = None) -> dict:
     loaded model name can avoid a redundant HTTP round-trip.
     """
     try:
+        if LLM_BACKEND == "lemonade":
+            if read_live_env_value("AMD_INFERENCE_LOCATION").lower() == "host":
+                host_status = await request_agent_json("GET", "/v1/llm/status", timeout=6)
+                stats = host_status.get("stats")
+            else:
+                if "llama-server" not in SERVICES:
+                    return {
+                        "tokens_per_second": 0,
+                        "lifetime_tokens": 0,
+                        "token_count_mode": "unavailable",
+                    }
+                host = SERVICES["llama-server"]["host"]
+                port = SERVICES["llama-server"]["port"]
+                client = await _get_httpx_client()
+                stats = None
+                last_error: Exception | None = None
+                api_key = read_live_env_value("LEMONADE_API_KEY")
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+                for prefix in ("/api/v1", "/v1"):
+                    try:
+                        resp = await client.get(
+                            f"http://{host}:{port}{prefix}/stats", headers=headers,
+                        )
+                        resp.raise_for_status()
+                        stats = resp.json()
+                        break
+                    except (httpx.HTTPError, ValueError) as exc:
+                        last_error = exc
+                if stats is None:
+                    raise ValueError(f"Lemonade stats endpoint is unavailable: {last_error}")
+            if not isinstance(stats, dict):
+                raise ValueError("Lemonade stats response is unavailable")
+            try:
+                tokens_per_second = float(stats.get("tokens_per_second") or 0)
+            except (TypeError, ValueError):
+                tokens_per_second = 0.0
+            if tokens_per_second and not is_plausible_single_request_tps(tokens_per_second):
+                logger.warning(
+                    "Ignoring implausible Lemonade single-request throughput: %s tok/s",
+                    tokens_per_second,
+                )
+                tokens_per_second = 0.0
+            output_tokens = int(_non_negative_number(stats.get("output_tokens")))
+            return {
+                "tokens_per_second": round(max(0.0, tokens_per_second), 1),
+                # Lemonade /v1/stats documents only the most recent request.
+                # It has no cumulative counter or stable event sequence, so
+                # polling cannot truthfully construct a lifetime total.
+                "lifetime_tokens": output_tokens,
+                "token_count_mode": "latest_completion",
+            }
+
+        if "llama-server" not in SERVICES:
+            return {
+                "tokens_per_second": 0,
+                "lifetime_tokens": _get_lifetime_tokens(),
+                "token_count_mode": "cumulative",
+            }
+
         host = SERVICES["llama-server"]["host"]
         port = SERVICES["llama-server"]["port"]
         metrics_port = int(os.environ.get("LLAMA_METRICS_PORT", port))
@@ -359,36 +485,77 @@ async def get_llama_metrics(model_hint: Optional[str] = None) -> dict:
         params = {"model": model_name} if model_name else {}
         client = await _get_httpx_client()
         resp = await client.get(url, params=params)
+        resp.raise_for_status()
 
         metrics = {}
         for line in resp.text.split("\n"):
-            if line.startswith("#"):
+            line = line.strip()
+            if not line or line.startswith("#"):
                 continue
-            if "tokens_predicted_total" in line:
-                metrics["tokens_predicted_total"] = float(line.split()[-1])
-            if "tokens_predicted_seconds_total" in line:
-                metrics["tokens_predicted_seconds_total"] = float(line.split()[-1])
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            metric_name = parts[0].split("{", 1)[0]
+            if metric_name.endswith("tokens_predicted_total"):
+                try:
+                    metrics["tokens_predicted_total"] = float(parts[-1])
+                except ValueError:
+                    pass
+            if metric_name.endswith("tokens_predicted_seconds_total"):
+                try:
+                    metrics["tokens_predicted_seconds_total"] = float(parts[-1])
+                except ValueError:
+                    pass
+
+        # A successful HTTP response is not sufficient proof that this is the
+        # llama.cpp Prometheus endpoint. Treat HTML, proxy error pages, and
+        # incomplete metric payloads as unavailable so they cannot reset the
+        # persistent server counter and double-count tokens after recovery.
+        if "tokens_predicted_total" not in metrics:
+            raise ValueError("llama-server metrics response has no token counter")
 
         now = time.time()
-        curr = metrics.get("tokens_predicted_total", 0)
-        gen_secs = metrics.get("tokens_predicted_seconds_total", 0)
+        curr = _non_negative_number(metrics["tokens_predicted_total"])
+        gen_secs = _non_negative_number(metrics.get("tokens_predicted_seconds_total"))
         if _prev_tokens["time"] > 0 and curr > _prev_tokens["count"]:
             delta_secs = gen_secs - _prev_tokens.get("gen_secs", 0)
             if delta_secs > 0:
                 _prev_tokens["tps"] = round((curr - _prev_tokens["count"]) / delta_secs, 1)
+            else:
+                _prev_tokens["tps"] = 0.0
+        else:
+            # The server is idle, has restarted, or reset its counters. A
+            # previous request's throughput is not live throughput.
+            _prev_tokens["tps"] = 0.0
         _prev_tokens["count"] = curr
         _prev_tokens["time"] = now
         _prev_tokens["gen_secs"] = gen_secs
 
         lifetime = _update_lifetime_tokens(curr)
-        return {"tokens_per_second": _prev_tokens["tps"], "lifetime_tokens": lifetime}
-    except (httpx.HTTPError, httpx.TimeoutException, OSError) as e:
-        logger.warning(f"get_llama_metrics failed: {e}")
-        return {"tokens_per_second": 0, "lifetime_tokens": _get_lifetime_tokens()}
+        return {
+            "tokens_per_second": _prev_tokens["tps"],
+            "lifetime_tokens": lifetime,
+            "token_count_mode": "cumulative",
+        }
+    except (AgentClientError, httpx.HTTPError, httpx.TimeoutException, OSError, ValueError, KeyError) as e:
+        logger.warning("get_llama_metrics failed: %s: %s", type(e).__name__, e)
+        if LLM_BACKEND == "lemonade":
+            return {
+                "tokens_per_second": 0,
+                "lifetime_tokens": 0,
+                "token_count_mode": "unavailable",
+            }
+        return {
+            "tokens_per_second": 0,
+            "lifetime_tokens": _get_lifetime_tokens(),
+            "token_count_mode": "cumulative",
+        }
 
 
 async def get_loaded_model() -> Optional[str]:
     """Query llama-server for actually loaded model name."""
+    if "llama-server" not in SERVICES:
+        return None
     try:
         host = SERVICES["llama-server"]["host"]
         port = SERVICES["llama-server"]["port"]
@@ -411,7 +578,7 @@ async def get_loaded_model() -> Optional[str]:
                 return m.get("id")
         if models:
             return models[0].get("id")
-    except (httpx.HTTPError, httpx.TimeoutException, ValueError) as e:
+    except (httpx.HTTPError, httpx.TimeoutException, ValueError, KeyError) as e:
         logger.debug("get_loaded_model failed: %s", e)
     return None
 
@@ -422,6 +589,8 @@ async def get_llama_context_size(model_hint: Optional[str] = None) -> Optional[i
     Accepts an optional *model_hint* to skip the redundant
     ``get_loaded_model()`` call when the caller already has it.
     """
+    if "llama-server" not in SERVICES:
+        return None
     try:
         host = SERVICES["llama-server"]["host"]
         port = SERVICES["llama-server"]["port"]
@@ -433,7 +602,7 @@ async def get_llama_context_size(model_hint: Optional[str] = None) -> Optional[i
         resp = await client.get(url)
         n_ctx = resp.json().get("default_generation_settings", {}).get("n_ctx")
         return int(n_ctx) if n_ctx else None
-    except (httpx.HTTPError, httpx.TimeoutException, ValueError) as e:
+    except (httpx.HTTPError, httpx.TimeoutException, ValueError, KeyError) as e:
         logger.debug("get_llama_context_size failed: %s", e)
         return None
 
@@ -556,7 +725,69 @@ async def get_all_services() -> list[ServiceStatus]:
             ))
         else:
             statuses.append(result)
-    return statuses
+    if not any(status.status in {"degraded", "down", "unhealthy"} for status in statuses):
+        return statuses
+
+    try:
+        snapshot = await request_agent_json("GET", "/v1/service/health", timeout=15)
+        if snapshot.get("schema_version") != "ods.host-service-health.v1":
+            raise ValueError("unsupported host service-health schema")
+        containers = snapshot.get("containers")
+        if not isinstance(containers, list):
+            raise ValueError("host service-health containers must be a list")
+        by_service = {
+            str(item.get("service_id")): item
+            for item in containers
+            if isinstance(item, dict) and item.get("service_id")
+        }
+        by_name = {
+            str(item.get("container_name")): item
+            for item in containers
+            if isinstance(item, dict) and item.get("container_name")
+        }
+    except (AgentClientError, ValueError):
+        by_service = {}
+        by_name = {}
+
+    reconciled: list[ServiceStatus] = []
+    for status in statuses:
+        config = SERVICES.get(status.id, {})
+        item = by_service.get(status.id) or by_name.get(str(config.get("container_name") or ""))
+        replacement = status.status
+        if item and config.get("type", "docker") == "docker":
+            health = str(item.get("health") or "none").casefold()
+            state = str(item.get("state") or "unknown").casefold()
+            if health == "healthy" and status.status == "degraded":
+                # A successful declared Docker healthcheck is authoritative for
+                # transient dashboard-network timeouts, but never masks HTTP
+                # errors or connection refusal from the application probe.
+                replacement = "healthy"
+            elif health == "unhealthy":
+                replacement = "unhealthy"
+            elif health == "starting" and status.status in {"down", "degraded"}:
+                replacement = "degraded"
+            elif state in {"exited", "dead", "removing"}:
+                replacement = "down"
+        if replacement != status.status:
+            status = status.model_copy(update={"status": replacement})
+        reconciled.append(status)
+
+    if LLM_BACKEND == "lemonade" and read_live_env_value("AMD_INFERENCE_LOCATION").lower() == "host":
+        llama_index = next(
+            (index for index, status in enumerate(reconciled) if status.id == "llama-server"),
+            None,
+        )
+        if llama_index is not None and reconciled[llama_index].status != "healthy":
+            try:
+                host_status = await request_agent_json("GET", "/v1/llm/status", timeout=6)
+                health = host_status.get("health")
+                if isinstance(health, dict) and str(health.get("status") or "").casefold() == "ok":
+                    reconciled[llama_index] = reconciled[llama_index].model_copy(
+                        update={"status": "healthy"},
+                    )
+            except AgentClientError:
+                pass
+    return reconciled
 
 
 # --- System Metrics ---
@@ -604,7 +835,8 @@ def get_disk_usage() -> DiskUsage:
     """Get disk usage for the ODS install directory."""
     path = INSTALL_DIR if os.path.exists(INSTALL_DIR) else os.path.expanduser("~")
     total, used, free = shutil.disk_usage(path)
-    return DiskUsage(path=path, used_gb=round(used / (1024**3), 2), total_gb=round(total / (1024**3), 2), percent=round(used / total * 100, 1))
+    percent = round(used / total * 100, 1) if total > 0 else 0.0
+    return DiskUsage(path=path, used_gb=round(used / (1024**3), 2), total_gb=round(total / (1024**3), 2), percent=percent)
 
 
 def get_model_info() -> Optional[ModelInfo]:
@@ -618,12 +850,28 @@ def get_model_info() -> Optional[ModelInfo]:
                     if "=" not in line or line.lstrip().startswith("#"):
                         continue
                     key, value = line.split("=", 1)
-                    env_values[key.strip()] = value.strip().strip('"\'')
+                    key = key.strip()
+                    if not key:
+                        continue
+                    value = parse_env_value(value)
+                    env_values[key] = value
 
             model_name = env_values.get("LLM_MODEL")
             if model_name:
                 size_gb, quant = 15.0, None
-                context = int(env_values.get("MAX_CONTEXT") or env_values.get("CTX_SIZE") or 32768)
+                # CTX_SIZE/MAX_CONTEXT come straight from .env and may be
+                # non-numeric (e.g. "auto", "8k", or a trailing comment); fall
+                # back to the default rather than 500-ing every caller. Mirrors
+                # the guard already used in routers/models.py.
+                context = 32768
+                for key in ("CTX_SIZE", "MAX_CONTEXT"):
+                    try:
+                        candidate = int(env_values.get(key) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if candidate > 0:
+                        context = candidate
+                        break
 
                 import re as _re
 
@@ -689,15 +937,14 @@ def get_bootstrap_status() -> BootstrapStatus:
         if status == "" and not data.get("bytesDownloaded") and not data.get("percent"):
             return BootstrapStatus(active=False)
 
-        # Reconcile with the filesystem: if the target model file is already
-        # present on disk, the download is effectively done regardless of what
-        # the status record says (covers stale "downloading" entries left by a
-        # crash or a parallel download path). Skip during "verifying" and
-        # "swapping" because the file has been renamed into place but SHA256,
-        # config updates, and the llama-server hot-swap may not have finished
-        # yet — returning inactive here would hide a subsequent failure.
+        # Reconcile with the filesystem only for non-active states. If the
+        # target model file is already present on disk and the status is
+        # non-active, the download is done enough for UI purposes. Active
+        # states remain busy because config updates and the llama-server
+        # hot-swap may not have finished yet; returning inactive here would
+        # hide a subsequent failure.
         model_name = data.get("model")
-        if model_name and status not in ("verifying", "swapping"):
+        if model_name and status not in ("downloading", "verifying", "swapping"):
             models_dir = Path(DATA_DIR) / "models"
             model_path = (models_dir / model_name).resolve()
             if model_path.is_relative_to(models_dir.resolve()):
@@ -768,7 +1015,7 @@ def get_uptime() -> int:
         elif _system == "Windows":
             import ctypes
             return ctypes.windll.kernel32.GetTickCount64() // 1000
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as e:
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, AttributeError) as e:
         logger.debug("get_uptime failed on %s: %s", _system, e)
     return 0
 
@@ -925,3 +1172,212 @@ def get_ram_metrics() -> dict:
     elif _system == "Darwin":
         return _get_ram_metrics_sysctl()
     return {"used_gb": 0, "total_gb": 0, "percent": 0}
+
+
+def string_extract_domain_names_safe(text: str) -> list:
+    """
+    Safely extract domain names (hostnames) from a raw string or text block.
+    Guards against None, non-string input, empty string, malformed URLs, and regex exceptions.
+    Returns a sorted list of unique lowercase domain names.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    if len(text) > 65536:
+        return []
+    # Tokenize first so an invalid long label cannot match a valid suffix.
+    # This extracts text candidates; it is not an SSRF/URL authorization check.
+    domains = set()
+    for candidate in re.findall(r"[A-Za-z0-9.-]+", text):
+        candidate = candidate.lower().strip(".")
+        labels = candidate.split(".")
+        if (len(candidate) <= 253 and len(labels) >= 2
+                and 2 <= len(labels[-1]) <= 63 and labels[-1].isalpha()
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                        for label in labels)):
+            domains.add(candidate)
+    return sorted(domains)
+
+
+def dict_key_path_setter_safe(d: dict, path_keys: list, value: any) -> dict:
+    """
+    Safely set a nested key value in a dictionary given a list of path keys.
+    Guards against invalid dictionaries, paths over 128 keys, and unsupported keys.
+    Invalid paths leave the dictionary untouched; valid paths replace scalar parents.
+    Returns the modified dictionary (or a new dict if d is None/invalid).
+    """
+    if d is None or not isinstance(d, dict):
+        d = {}
+    if (not isinstance(path_keys, (list, tuple)) or not 1 <= len(path_keys) <= 128
+            or any(type(key) not in (str, int) for key in path_keys)):
+        return d
+    
+    current = d
+    for key in path_keys[:-1]:
+        k_str = key
+        if k_str not in current or not isinstance(current[k_str], dict):
+            current[k_str] = {}
+        current = current[k_str]
+    
+    final_key = path_keys[-1]
+    current[final_key] = value
+    return d
+
+
+def numeric_safe_geometric_mean(numbers: list) -> float:
+    """
+    Safely compute the geometric mean of a list of positive numbers.
+    Guards against None, empty list, non-sequence types, negative/zero numbers,
+    NaN/Inf values, and float overflow/underflow using log-sum.
+    """
+    if not isinstance(numbers, (list, tuple)) or not numbers:
+        return 0.0
+    import math
+    valid_nums = []
+    for x in numbers:
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            try:
+                number = float(x)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(number) and number > 0:
+                valid_nums.append(number)
+    if not valid_nums:
+        return 0.0
+    try:
+        scale = max(valid_nums)
+        smallest = min(valid_nums)
+        if smallest == scale:
+            return scale
+        mean_log = math.fsum(math.log(x) / len(valid_nums) for x in valid_nums)
+        return min(scale, max(smallest, math.exp(mean_log)))
+    except OverflowError:
+        return scale  # Rounding at the largest representable finite float.
+    except ValueError:
+        return 0.0
+
+
+def list_deduplicate_by_key_safe(items: list, key_or_attr: any) -> list:
+    """
+    Safely deduplicate a list of dictionaries or objects by a specified key or attribute,
+    preserving original order and guarding against None, unhashable keys, type errors, or missing keys.
+    """
+    if not isinstance(items, (list, tuple)):
+        return []
+    if key_or_attr is None or not isinstance(key_or_attr, (str, int)):
+        return list(items)
+    
+    seen = set()
+    structured = []
+    missing = object()
+    result = []
+    for item in items:
+        val = missing
+        if isinstance(item, dict):
+            val = item.get(key_or_attr, missing)
+        else:
+            try:
+                val = getattr(item, str(key_or_attr), missing)
+            except (AttributeError, TypeError, ValueError):
+                val = missing
+        if val is missing:
+            result.append(item)
+            continue
+        try:
+            key_val = (type(val), val)
+            hash(key_val)
+        except TypeError:
+            # Do not equate a list with its string representation or discard
+            # unrelated records that have no key.
+            try:
+                duplicate = any(type(val) is type(previous) and val == previous for previous in structured)
+            except (TypeError, ValueError, RecursionError):
+                duplicate = False
+            if not duplicate:
+                structured.append(val)
+                result.append(item)
+            continue
+        
+        if key_val not in seen:
+            seen.add(key_val)
+            result.append(item)
+    return result
+
+
+def string_snake_to_pascal_case_safe(text: str) -> str:
+    """
+    Safely convert snake_case or kebab-case string to PascalCase.
+    Guards against None, non-string, whitespace, numbers, and multiple delimiters.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    import re
+    clean = text.strip().replace("-", "_")
+    parts = [p for p in re.split(r'_+', clean) if p]
+    if not parts:
+        return ""
+    return "".join(p.capitalize() for p in parts)
+
+
+def dict_flatten_nested_safe(d: dict, separator: str = '.', max_depth: int = 10) -> dict:
+    """
+    Safely flatten a nested dictionary into a flat dictionary with delimiter-separated keys.
+    Guards against None, non-dict, maximum recursion depth limit, circular references, and non-string separators.
+    """
+    if not isinstance(d, dict):
+        return {}
+    if not isinstance(separator, str):
+        separator = '.'
+    if type(max_depth) is not int or max_depth < 1:
+        max_depth = 10
+    max_depth = min(max_depth, 128)
+    
+    result = {}
+    
+    # Iterative traversal avoids Python recursion limits. Cycles and depth
+    # boundaries remain leaf values, just like other unflattened dictionaries.
+    pending = [(d, '', 0, frozenset({id(d)}))]
+    while pending:
+        current, prefix, depth, ancestors = pending.pop()
+        for k, v in current.items():
+            str_key = str(k)
+            new_key = f"{prefix}{separator}{str_key}" if prefix else str_key
+            if isinstance(v, dict) and v and depth + 1 < max_depth and id(v) not in ancestors:
+                pending.append((v, new_key, depth + 1, ancestors | {id(v)}))
+            else:
+                result[new_key] = v
+    
+    return result
+
+
+def numeric_exponential_moving_average_safe(values: list, alpha: float = 0.2) -> list:
+    """
+    Safely compute Exponential Moving Average (EMA) over a numeric sequence.
+    Guards against None, non-sequence types, empty lists, NaN/Inf floats, and invalid alpha range (0 < alpha <= 1).
+    """
+    if not isinstance(values, (list, tuple)) or not values:
+        return []
+    import math
+    if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not 0 < alpha <= 1:
+        alpha = 0.2
+    if alpha <= 0 or alpha > 1:
+        alpha = 0.2
+    
+    valid_vals = []
+    for v in values:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            try:
+                number = float(v)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(number):
+                valid_vals.append(number)
+    if not valid_vals:
+        return []
+    
+    ema = []
+    current = valid_vals[0]
+    ema.append(current)
+    for v in valid_vals[1:]:
+        current = alpha * v + (1 - alpha) * current
+        ema.append(current)
+    return ema

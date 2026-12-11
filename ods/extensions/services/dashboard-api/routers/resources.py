@@ -1,22 +1,27 @@
 """Per-service resource metrics."""
 
 import asyncio
-import json
 import logging
 import re
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from config import AGENT_URL, DATA_DIR, ODS_AGENT_KEY, GPU_BACKEND, SERVICES
+from config import DATA_DIR, GPU_BACKEND, SERVICES
 from helpers import dir_size_gb
+from host_agent_client import (
+    AgentClientError,
+    AgentHTTPError,
+    AgentProtocolError,
+    AgentUnavailable,
+    request_json as request_agent_json,
+)
 from security import verify_api_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["resources"])
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_resource_refreshes: dict[str, asyncio.Task] = {}
 
 _DATA_DIR_MAP = {
     "models": "llama-server",
@@ -61,42 +66,62 @@ def _scan_service_disk() -> dict[str, dict]:
 
 def _fetch_container_stats() -> list[dict]:
     """Fetch container stats from host agent."""
-    url = f"{AGENT_URL}/v1/service/stats"
-    headers = {"Authorization": f"Bearer {ODS_AGENT_KEY}"}
-    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            return data.get("containers", [])
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        data = request_agent_json("GET", "/v1/service/stats", timeout=10)
+        return data.get("containers", [])
+    except (AgentClientError, OSError):
         logger.debug("Could not fetch container stats from host agent")
         return []
 
 
 def _post_agent_json(path: str, body: dict, timeout: int = 65) -> dict:
     """POST JSON to the host agent and return its JSON response."""
-    url = f"{AGENT_URL}{path}"
-    payload = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {ODS_AGENT_KEY}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode() or "{}")
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode() or "{}").get("error")
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            detail = exc.reason
-        raise HTTPException(status_code=exc.code, detail=detail or "Host agent request failed") from exc
-    except (urllib.error.URLError, OSError) as exc:
+        return request_agent_json("POST", path, payload=body, timeout=timeout)
+    except AgentHTTPError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail or "Host agent request failed",
+        ) from exc
+    except AgentUnavailable as exc:
+        logger.warning("Host agent unavailable at %s: %s", path, exc)
         raise HTTPException(status_code=503, detail=f"Host agent unavailable: {exc}") from exc
+    except AgentProtocolError as exc:
+        raise HTTPException(status_code=500, detail=f"Host agent call failed: {exc}") from exc
+
+
+def _observe_resource_refresh(task: asyncio.Task) -> None:
+    # Retrieve failures even if every HTTP waiter has disconnected. Awaiters
+    # still receive the same exception; no failed value enters the cache.
+    error = None if task.cancelled() else task.exception()
+    if error is not None:
+        logger.error("Resource collection failed", exc_info=(type(error), error, error.__traceback__))
+
+
+async def _resource_snapshot(key: str, collector, ttl: int):
+    from main import _cache  # noqa: PLC0415
+
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    task = _resource_refreshes.get(key)
+    if task is None:
+        async def collect():
+            try:
+                value = await asyncio.to_thread(collector)
+                if _resource_refreshes.get(key) is asyncio.current_task():
+                    _cache.set(key, value, ttl)
+                return value
+            finally:
+                if _resource_refreshes.get(key) is asyncio.current_task():
+                    del _resource_refreshes[key]
+
+        task = asyncio.create_task(collect())
+        _resource_refreshes[key] = task
+        task.add_done_callback(_observe_resource_refresh)
+    # Cancelling an HTTP request cannot stop a running to_thread collector.
+    # Keep its ownership until completion so the next request can join it.
+    return await asyncio.shield(task)
 
 
 @router.get("/api/services/resources")
@@ -113,19 +138,17 @@ async def service_resources(api_key: str = Depends(verify_api_key)):
     if need_containers or need_disk:
         tasks = []
         if need_containers:
-            tasks.append(asyncio.to_thread(_fetch_container_stats))
+            tasks.append(_resource_snapshot("service_resources_containers", _fetch_container_stats, 20))
         if need_disk:
-            tasks.append(asyncio.to_thread(_scan_service_disk))
+            tasks.append(_resource_snapshot("service_resources_disk", _scan_service_disk, 60))
 
         results = await asyncio.gather(*tasks)
         idx = 0
         if need_containers:
             container_stats = results[idx]
             idx += 1
-            _cache.set("service_resources_containers", container_stats, 20)
         if need_disk:
             disk_usage = results[idx]
-            _cache.set("service_resources_disk", disk_usage, 60)
 
     container_stats = container_stats or []
     disk_usage = disk_usage or {}
@@ -218,5 +241,8 @@ async def restart_service(service_id: str, api_key: str = Depends(verify_api_key
     )
 
     from main import _cache  # noqa: PLC0415 — deferred import to avoid circular dependency
+    # An older in-flight read may finish after the restart acknowledgement.
+    # Let its existing waiters finish without republishing it for new readers.
+    _resource_refreshes.pop("service_resources_containers", None)
     _cache.invalidate("service_resources_containers")
     return result

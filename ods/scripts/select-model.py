@@ -19,6 +19,7 @@ from typing import Any
 
 VRAM_FIT_TOLERANCE_GB = 0.25
 POLICY = "context-aware-largest-capable-general-v1"
+PIXEL_AGENT_POLICY = "pixel-agent-capability-v1"
 SPARK_AARCH64_POLICY = "spark-aarch64-nv-ultra-a3b-v1"
 SPARK_AARCH64_MODEL_ID = "qwen3.6-35b-a3b-ud-q4"
 # Unified-memory hosts (Strix Halo SH_LARGE, future AMD/NV unified-memory
@@ -93,6 +94,21 @@ def normalize_model(raw: dict[str, Any]) -> dict[str, Any] | None:
         context_length = int(raw.get("context_length") or 0)
     except (TypeError, ValueError):
         context_length = 0
+    app_compatibility = (
+        raw.get("app_compatibility")
+        if isinstance(raw.get("app_compatibility"), dict)
+        else {}
+    )
+    agent_viability = (
+        app_compatibility.get("agent_viability")
+        if isinstance(app_compatibility.get("agent_viability"), dict)
+        else {}
+    )
+    pixel_agent = (
+        app_compatibility.get("pixel_agent")
+        if isinstance(app_compatibility.get("pixel_agent"), dict)
+        else {}
+    )
     return {
         "id": str(model_id),
         "name": raw.get("name") or str(model_id),
@@ -108,15 +124,27 @@ def normalize_model(raw: dict[str, Any]) -> dict[str, Any] | None:
         "quantization": raw.get("quantization") or "",
         "specialty": raw.get("specialty") or "General",
         "llama_server_image": raw.get("llama_server_image") or "",
+        "install_recommendation": value_enabled(raw.get("install_recommendation", True)),
+        "agent_viability_status": normalize_key(agent_viability.get("status")),
+        "pixel_agent_status": normalize_key(pixel_agent.get("status")),
         "runtime_profiles": raw.get("runtime_profiles") if isinstance(raw.get("runtime_profiles"), list) else [],
     }
+
+
+def curated_source_allowed(model: dict[str, Any]) -> bool:
+    """Return whether a catalog record is eligible for curated selection."""
+    return str(model.get("source") or "").strip().lower() in {"", "curated"}
 
 
 def load_catalog(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as fh:
         data = json.load(fh)
     return [
-        model for model in (normalize_model(raw) for raw in data.get("models", []))
+        model for model in (
+            normalize_model(raw)
+            for raw in data.get("models", [])
+            if curated_source_allowed(raw)
+        )
         if model is not None
     ]
 
@@ -249,14 +277,97 @@ def score_model(model: dict[str, Any], capacity_gb: float, profile: str) -> floa
     return specialty_weight + family_bonus + context_bonus + capability - headroom_penalty
 
 
+def install_recommendation_allowed(model: dict[str, Any]) -> bool:
+    return bool(model.get("gguf_url")) and bool(model.get("install_recommendation", True))
+
+
+def pixel_agent_ready(model: dict[str, Any]) -> bool:
+    """Require an explicit real-Pixel capability verdict for the Pixel route."""
+    return normalize_key(model.get("pixel_agent_status")) in {
+        "verified",
+        "pixel-agent-viable",
+    }
+
+
+def size_within_ceiling(model: dict[str, Any], max_size_mb: float) -> bool:
+    """True if `model` respects an optional tier size ceiling.
+
+    `max_size_mb` <= 0 means "no ceiling" (unbounded, current behavior).
+    A small tolerance absorbs rounding differences between the tier map's
+    declared LLM_MODEL_SIZE_MB and the catalog's size_mb for the same
+    model, so the tier's own designated model is never excluded by its
+    own ceiling.
+    """
+    if max_size_mb <= 0:
+        return True
+    size_mb = float(model.get("size_mb") or 0)
+    tolerance_mb = max(max_size_mb * 0.02, 64.0)
+    return size_mb <= max_size_mb + tolerance_mb
+
+
 def rank_models(catalog: list[dict[str, Any]], capacity_gb: float, profile: str,
                 installable_only: bool, backend: str, memory_type: str,
-                vram_mb: int, ram_gb: int, host_arch: str) -> list[dict[str, Any]]:
+                vram_mb: int, ram_gb: int, host_arch: str,
+                max_size_mb: float = 0,
+                agent_ready_only: bool = False) -> list[dict[str, Any]]:
+    def ranked_candidates(*, enforce_size_ceiling: bool) -> list[dict[str, Any]]:
+        ranked_pool: list[tuple[float, dict[str, Any]]] = []
+        for model in catalog:
+            if installable_only and not install_recommendation_allowed(model):
+                continue
+            if agent_ready_only and not pixel_agent_ready(model):
+                continue
+            if not family_allowed(model, profile):
+                continue
+            if enforce_size_ceiling and not size_within_ceiling(model, max_size_mb):
+                continue
+            runtime_profile = matching_runtime_profile(
+                model, backend, memory_type, vram_mb, ram_gb, host_arch
+            )
+            candidate_model = (
+                {**model, "_runtime_profile": runtime_profile}
+                if runtime_profile
+                else model
+            )
+            required = effective_required_memory_gb(candidate_model, runtime_profile)
+            if not fits(required, capacity_gb):
+                continue
+            ranked_pool.append(
+                (score_model(candidate_model, capacity_gb, profile), candidate_model)
+            )
+        ranked_pool.sort(
+            key=lambda item: (
+                item[0],
+                effective_required_memory_gb(
+                    item[1], item[1].get("_runtime_profile")
+                ),
+                effective_context_length(
+                    item[1], item[1].get("_runtime_profile")
+                ),
+            ),
+            reverse=True,
+        )
+        return [model for _, model in ranked_pool]
+
+    ranked = ranked_candidates(enforce_size_ceiling=True)
+    # A tier size ceiling is a resource preference, not permission to ship a
+    # knowingly failed default model for Pixel. If no explicitly verified
+    # agent model fits below the ceiling, relax only that ceiling while still
+    # enforcing artifact pins, hardware memory fit, family, and installability.
+    if not ranked and agent_ready_only and max_size_mb > 0:
+        ranked = ranked_candidates(enforce_size_ceiling=False)
+    if ranked:
+        return ranked
+    if agent_ready_only:
+        return []
+
     candidates = []
     for model in catalog:
-        if installable_only and not model.get("gguf_url"):
+        if installable_only and not install_recommendation_allowed(model):
             continue
         if not family_allowed(model, profile):
+            continue
+        if not size_within_ceiling(model, max_size_mb):
             continue
         runtime_profile = matching_runtime_profile(model, backend, memory_type, vram_mb, ram_gb, host_arch)
         candidate_model = {**model, "_runtime_profile": runtime_profile} if runtime_profile else model
@@ -267,7 +378,15 @@ def rank_models(catalog: list[dict[str, Any]], capacity_gb: float, profile: str,
     if not candidates:
         fallback_pool = [
             model for model in catalog
-            if (not installable_only or model.get("gguf_url")) and family_allowed(model, profile)
+            if (not installable_only or install_recommendation_allowed(model))
+            and family_allowed(model, profile)
+            and size_within_ceiling(model, max_size_mb)
+        ] or [
+            model for model in catalog
+            if (not installable_only or install_recommendation_allowed(model)) and family_allowed(model, profile)
+        ] or [
+            model for model in catalog
+            if install_recommendation_allowed(model)
         ] or catalog
         fallback = min(fallback_pool, key=lambda m: float(m.get("vram_required_gb") or 999))
         return [fallback]
@@ -315,7 +434,7 @@ def arch_policy_model(catalog: list[dict[str, Any]], tier: str, profile: str,
         return None, None
 
     for model in catalog:
-        if installable_only and not model.get("gguf_url"):
+        if installable_only and not install_recommendation_allowed(model):
             continue
         if normalize_key(model.get("id")) == normalize_key(SPARK_AARCH64_MODEL_ID):
             policy = SPARK_AARCH64_POLICY if is_spark_aarch64 else UNIFIED_MEMORY_POLICY
@@ -398,12 +517,27 @@ def main() -> int:
     parser.add_argument("--ram-gb", type=int, default=0)
     parser.add_argument("--profile", default="qwen")
     parser.add_argument("--tier", default="1")
+    parser.add_argument(
+        "--max-size-mb", type=float, default=0,
+        help="Optional ceiling on selected model size_mb, e.g. the tier map's "
+             "LLM_MODEL_SIZE_MB. 0 (default) leaves selection unbounded, "
+             "picking the largest catalog model that fits available memory.",
+    )
     parser.add_argument("--host-arch", default="unknown")
     parser.add_argument("--installable-only", action="store_true")
+    parser.add_argument(
+        "--agent-ready-only",
+        action="store_true",
+        help="Select only models with an explicit verified Pixel capability verdict; "
+             "used for the Pixel default route.",
+    )
     parser.add_argument("--env", action="store_true", help="print shell assignments")
     args = parser.parse_args()
 
     catalog = load_catalog(args.catalog)
+    if not catalog:
+        print("error: model catalog is empty (no usable models)", file=sys.stderr)
+        return 1
     profile = effective_profile(normalize_profile(args.profile), args.backend, args.tier)
     capacity_gb, memory_label = usable_memory_gb(args.backend, args.memory_type, args.vram_mb, args.ram_gb)
     confidence = "high" if args.backend not in {"unknown", "none"} and capacity_gb > 0 else "medium"
@@ -417,10 +551,21 @@ def main() -> int:
         args.vram_mb,
         args.ram_gb,
         args.host_arch,
+        args.max_size_mb,
+        args.agent_ready_only,
     )
-    arch_selected, arch_policy_tag = arch_policy_model(
-        catalog, args.tier, profile, args.host_arch, args.memory_type, args.installable_only, ranked[0],
-    )
+    if not ranked:
+        print(
+            "error: no explicitly verified Pixel agent model fits the detected hardware",
+            file=sys.stderr,
+        )
+        return 2
+    arch_selected, arch_policy_tag = (None, None)
+    if not args.agent_ready_only:
+        arch_selected, arch_policy_tag = arch_policy_model(
+            catalog, args.tier, profile, args.host_arch, args.memory_type,
+            args.installable_only, ranked[0],
+        )
     if arch_selected:
         selected = arch_selected
         alternatives = [selected] + [
@@ -433,9 +578,23 @@ def main() -> int:
     else:
         selected = ranked[0]
         alternatives = ranked[:3]
-        policy = POLICY
+        policy = f"{POLICY}+{PIXEL_AGENT_POLICY}" if args.agent_ready_only else POLICY
         source = "catalog_runtime_profile_pre_download" if selected.get("_runtime_profile") else "catalog_fit_pre_download"
         reason = recommendation_reason(selected, capacity_gb, memory_label, args.backend, confidence)
+        if args.agent_ready_only:
+            reason += " Pixel default selection requires an explicit verified Pixel capability verdict."
+        if args.max_size_mb > 0 and size_within_ceiling(selected, args.max_size_mb):
+            reason += (
+                f" Bounded by --tier {args.tier}'s model size ceiling "
+                f"({args.max_size_mb:g}MB); use ODS_DISABLE_CATALOG_MODEL_SELECTOR=true "
+                f"to bypass."
+            )
+        elif args.max_size_mb > 0:
+            reason += (
+                f" Pixel capability readiness overrides --tier {args.tier}'s "
+                f"{args.max_size_mb:g}MB model size preference because no verified "
+                "agent model fits beneath it."
+            )
 
     selected_public = {key: value for key, value in selected.items() if key != "_runtime_profile"}
     payload = {

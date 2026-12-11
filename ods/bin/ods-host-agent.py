@@ -13,32 +13,113 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import collections
+import hashlib
 import importlib
+import importlib.util
 import json
 import logging
+import math
 import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
 import stat as stat_mod
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, urlparse
+from urllib import error as urllib_error, request as urllib_request
+from urllib.parse import parse_qs, unquote, urlparse
+
+# Model Switchboard (PR 1, observe mode): stdlib-only sibling package. The
+# import is fail-open — a missing/broken package disables state recording but
+# never the agent itself.
+_SWITCHBOARD_BIN_DIR = str(Path(__file__).resolve().parent)
+if _SWITCHBOARD_BIN_DIR not in sys.path:
+    sys.path.insert(0, _SWITCHBOARD_BIN_DIR)
+try:
+    from model_switchboard import state as _switchboard_state
+except Exception:  # pragma: no cover - import environment dependent
+    _switchboard_state = None
+try:
+    from model_switchboard import adapters as _switchboard_adapters
+    from model_switchboard import reconciler as _switchboard_reconciler
+except Exception:  # pragma: no cover - import environment dependent
+    _switchboard_adapters = None
+    _switchboard_reconciler = None
+try:
+    from remote_provider.egress import (
+        ROUTING_STATE_SCHEMA as _REMOTE_PROVIDER_ROUTING_STATE_SCHEMA,
+    )
+    from remote_provider.lifecycle import (
+        LifecycleError as _RemoteProviderLifecycleError,
+        plan_lifecycle_operation as _plan_remote_provider_lifecycle_operation,
+    )
+    from remote_provider.policy import PolicyError as _RemoteProviderPolicyError
+    from remote_provider.probe import (
+        PROBE_RECEIPT_SCHEMA as _REMOTE_PROVIDER_PROBE_RECEIPT_SCHEMA,
+        ProbeError as _RemoteProviderProbeError,
+        probe_direct_provider as _probe_remote_provider_direct,
+        public_probe_receipt as _remote_provider_public_probe_receipt,
+    )
+    from remote_provider.ssh_supervisor import (
+        SSH_SUPERVISOR_PLAN_SCHEMA as _REMOTE_PROVIDER_SSH_SUPERVISOR_PLAN_SCHEMA,
+        ssh_supervisor_plan as _remote_provider_ssh_supervisor_plan,
+    )
+except Exception:  # pragma: no cover - import environment dependent
+    _RemoteProviderLifecycleError = ValueError
+    _RemoteProviderPolicyError = ValueError
+    _RemoteProviderProbeError = RuntimeError
+    _REMOTE_PROVIDER_PROBE_RECEIPT_SCHEMA = "ods.remote-provider-probe-receipt.v1"
+    _REMOTE_PROVIDER_ROUTING_STATE_SCHEMA = "ods.remote-routing-state.v1"
+    _REMOTE_PROVIDER_SSH_SUPERVISOR_PLAN_SCHEMA = "ods.remote-provider-ssh-supervisor-plan.v1"
+    _plan_remote_provider_lifecycle_operation = None
+    _probe_remote_provider_direct = None
+    _remote_provider_public_probe_receipt = None
+    _remote_provider_ssh_supervisor_plan = None
+
+_MODEL_MEMORY_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "extensions"
+    / "services"
+    / "dashboard-api"
+    / "model_memory.py"
+)
+_model_memory_spec = importlib.util.spec_from_file_location(
+    "_ods_model_memory",
+    _MODEL_MEMORY_PATH,
+)
+if _model_memory_spec is None or _model_memory_spec.loader is None:
+    raise ImportError(f"Cannot load shared model memory policy: {_MODEL_MEMORY_PATH}")
+_model_memory = importlib.util.module_from_spec(_model_memory_spec)
+_model_memory_spec.loader.exec_module(_model_memory)
+required_model_memory_gb = _model_memory.required_model_memory_gb
 
 VERSION = "1.0.0"
 ODS_VERSION = VERSION
 SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+PIXEL_OPS_JOB_ID_RE = re.compile(r"^ops-[0-9]{13}-[a-f0-9]{12}$")
+PIXEL_OPS_PLAN_HASH_RE = re.compile(r"^[a-f0-9]{64}$")
+PIXEL_OPS_STATUS_HELPER = Path("/usr/local/libexec/ods-pixel-extension-manager.py")
+PIXEL_OPS_STATUS_SOCKET = "/run/ods-pixel-manager/extension-manager.sock"
+PIXEL_OPS_STATUS_KIND = "ods-pixel-operations-status"
+# backup_id is interpolated into a backup directory name by ods-update.sh
+# (BACKUP_DIR/backup-<backup_id>-<ts>). Restrict it to a plain label so it can
+# never contain a path separator or ".." and escape BACKUP_DIR.
+BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 MAX_BODY = 16384
+MAX_TELEMETRY_RESPONSE_BYTES = 1024 * 1024
 SUBPROCESS_TIMEOUT_START = 600  # 10 min — image pulls can be slow
 SUBPROCESS_TIMEOUT_STOP = 120   # 2 min — stop should be fast
 HOOK_TIMEOUT = 120              # 2 min — hook execution timeout
@@ -48,13 +129,17 @@ VALID_HOOK_NAMES = frozenset({
 })
 logger = logging.getLogger("ods-host-agent")
 
+_MACOS_LLM_BRIDGE_LABEL = "com.ods.llm-bridge"
+_MACOS_HOST_AGENT_BRIDGE_LABEL = "com.ods.host-agent-bridge"
+
 # Hardcoded fallback — used when core-service-ids.json is missing or unreadable.
 # Prevents fail-open: without this, a missing JSON file would allow anyone with
 # the API key to stop core services like llama-server or dashboard-api.
 _FALLBACK_CORE_IDS = frozenset({
-    "dashboard-api", "dashboard", "llama-server", "open-webui",
+    "dashboard-api", "dashboard", "llama-server", "model-router", "open-webui",
     "litellm", "langfuse", "hermes", "hermes-proxy", "n8n", "openclaw", "opencode",
-    "perplexica", "searxng", "qdrant", "tts", "whisper",
+    "perplexica", "searxng", "qdrant", "remote-provider-egress",
+    "remote-provider-ssh-tunnel", "tts", "whisper",
     "embeddings", "token-spy", "comfyui", "ape", "privacy-shield",
 })
 
@@ -62,14 +147,71 @@ INSTALL_DIR: Path = Path()
 DATA_DIR: Path = Path()
 AGENT_API_KEY: str = ""
 GPU_BACKEND: str = "nvidia"
+STARTUP_ODS_MODE: str | None = None
 TIER: str = "1"
 GPU_COUNT: str = "1"
 CORE_SERVICE_IDS: set = set()
+_REMOTE_PROVIDER_EGRESS_UID = 10778
+_REMOTE_PROVIDER_EGRESS_GID = 10778
+_REMOTE_PROVIDER_EGRESS_PROBE_SCHEMA = "ods.remote-provider-egress-probe.v1"
+_REMOTE_PROVIDER_PROOF_RECORD_SCHEMA = "ods.remote-provider-proof-record.v1"
+_REMOTE_PROVIDER_ACTIVATION_STATE_SCHEMA = "ods.remote-provider-activation-state.v1"
+_REMOTE_PROVIDER_SECRET_FIELD_TO_REF = {
+    "apiKey": "REMOTE_LLM_API_KEY",
+    "peerToken": "REMOTE_ODS_PEER_TOKEN",
+    "sshPrivateKey": "REMOTE_LLM_SSH_PRIVATE_KEY",
+    "sshKnownHosts": "REMOTE_LLM_SSH_KNOWN_HOSTS",
+    "tlsCaPem": "REMOTE_LLM_TLS_CA_PEM",
+    "tlsClientCert": "REMOTE_LLM_TLS_CLIENT_CERT",
+    "tlsClientKey": "REMOTE_LLM_TLS_CLIENT_KEY",
+}
+_REMOTE_PROVIDER_SECRET_REF_TO_FILENAME = {
+    "REMOTE_LLM_API_KEY": "provider-api-key",
+    "REMOTE_ODS_PEER_TOKEN": "peer-token",
+    "REMOTE_LLM_SSH_PRIVATE_KEY": "ssh-identity",
+    "REMOTE_LLM_SSH_KNOWN_HOSTS": "known_hosts",
+    "REMOTE_LLM_TLS_CA_PEM": "tls-ca.pem",
+    "REMOTE_LLM_TLS_CLIENT_CERT": "tls-client-cert.pem",
+    "REMOTE_LLM_TLS_CLIENT_KEY": "tls-client-key.pem",
+}
+# Secrets consumed by one of the two hardened remote-provider containers. The
+# peer token is deliberately excluded: it is host/dashboard custody and stays
+# owner-only. Provider containers mount only the remote-provider state subtree
+# read-only and receive the installation data group as a supplementary group.
+_REMOTE_PROVIDER_CONTAINER_SECRET_REFS = frozenset({
+    "REMOTE_LLM_API_KEY",
+    "REMOTE_LLM_SSH_PRIVATE_KEY",
+    "REMOTE_LLM_SSH_KNOWN_HOSTS",
+    "REMOTE_LLM_TLS_CA_PEM",
+    "REMOTE_LLM_TLS_CLIENT_CERT",
+    "REMOTE_LLM_TLS_CLIENT_KEY",
+})
+_windows_gpu_metrics_cache: tuple[float, dict | None] = (0.0, None)
+_windows_dxgi_adapters_cache: tuple[float, list[dict]] = (0.0, [])
+_windows_llm_status_cache: tuple[float, dict | None] = (0.0, None)
+_service_health_cache: tuple[float, dict | None] = (0.0, None)
+_windows_gpu_metrics_lock = threading.Lock()
+_windows_llm_status_lock = threading.Lock()
+_service_health_lock = threading.Lock()
+WINDOWS_WHISPER_CUDA_MIN_DRIVER_MAJOR = 575
 # Always-on services defined in docker-compose.base.yml — never stoppable via API.
 # Distinct from CORE_SERVICE_IDS (which is the allowlist of known service IDs).
-ALWAYS_ON_SERVICES: frozenset = frozenset({"llama-server", "open-webui", "dashboard", "dashboard-api"})
+ALWAYS_ON_SERVICES: frozenset = frozenset({
+    "llama-server", "model-router", "remote-provider-egress", "remote-provider-ssh-tunnel",
+    "open-webui", "dashboard", "dashboard-api",
+})
 USER_EXTENSIONS_DIR: Path = Path()
 EXTENSIONS_DIR: Path = Path()
+_ODS_MODES = frozenset({"local", "cloud", "hybrid", "lemonade"})
+_LOCAL_MODEL_MODES = frozenset({"local", "hybrid", "lemonade"})
+_MODEL_TIER_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+_MODEL_TIERS = frozenset({
+    "0", "1", "2", "3", "4", "ARC", "ARC_LITE",
+    "NV_ULTRA", "SH_COMPACT", "SH_LARGE",
+})
+_MIN_MODEL_CONTEXT = 1024
+_MAX_MODEL_CONTEXT = 9007199254740991
+_MIN_MANAGED_PIXEL_CONTEXT = 4096
 
 # Per-service locks to prevent concurrent start+stop races on the same service
 _service_locks: dict[str, threading.Lock] = collections.defaultdict(threading.Lock)
@@ -77,7 +219,7 @@ _ALLOWED_CORE_RECREATE_IDS = frozenset({
     "llama-server", "open-webui", "litellm", "langfuse", "n8n",
     "hermes", "hermes-proxy", "openclaw", "opencode", "perplexica", "searxng", "qdrant",
     "tts", "whisper", "embeddings", "token-spy", "comfyui",
-    "ape", "privacy-shield",
+    "ape", "privacy-shield", "model-router",
 })
 
 
@@ -155,8 +297,59 @@ def _ensure_windows_resolver_pyyaml(python_cmd: str) -> None:
         )
 
 
+def _nvidia_smi_binary() -> str | None:
+    resolved = shutil.which("nvidia-smi")
+    if resolved:
+        return resolved
+    # WSL exposes the Windows NVIDIA bridge here, but systemd services do not
+    # necessarily inherit the interactive shell PATH entry for this directory.
+    for candidate in (
+        Path("/usr/lib/wsl/lib/nvidia-smi"),
+        Path("/usr/bin/nvidia-smi"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _nvidia_driver_major() -> int:
+    nvidia_smi = _nvidia_smi_binary()
+    if not nvidia_smi:
+        return 0
+    try:
+        result = subprocess.run(
+            [nvidia_smi, "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+    if result.returncode != 0:
+        return 0
+    first = (result.stdout or "").strip().splitlines()
+    if not first:
+        return 0
+    match = re.match(r"^(\d+)", first[0].strip())
+    return int(match.group(1)) if match else 0
+
+
+def _windows_whisper_cuda_supported(env: dict) -> bool:
+    if platform.system() != "Windows":
+        return True
+    gpu_backend = str(env.get("GPU_BACKEND") or GPU_BACKEND or "").lower()
+    if gpu_backend != "nvidia":
+        return False
+
+    acceleration = str(env.get("WHISPER_ACCELERATION") or "").strip().lower()
+    image = str(env.get("WHISPER_IMAGE") or "").strip().lower()
+    if acceleration == "cpu" or (image and "cpu" in image):
+        return False
+
+    return _nvidia_driver_major() >= WINDOWS_WHISPER_CUDA_MIN_DRIVER_MAJOR
+
+
 def _find_usable_bash() -> str | None:
-    """Return a Bash executable that can run shell scripts on this host."""
+    """Return a Bash executable compatible with this host's path contract."""
     global _usable_bash
     if isinstance(_usable_bash, str):
         return _usable_bash
@@ -164,11 +357,24 @@ def _find_usable_bash() -> str | None:
         return None
 
     candidates: list[str] = []
-    found = shutil.which("bash")
-    if found:
-        candidates.append(found)
-
     if platform.system() == "Windows":
+        # The host agent passes MSYS-style paths (``/c/...``) to every bundled
+        # shell script.  A WSL launcher can successfully run ``bash -lc`` but
+        # expects ``/mnt/c/...`` instead, so a generic PATH probe is not enough.
+        # Prefer Bash shipped with Git for Windows, which is also the runtime
+        # required by the Windows installer.
+        git = shutil.which("git")
+        if git and PureWindowsPath(git).name.lower() in {"git", "git.exe"}:
+            git_path = PureWindowsPath(git)
+            git_root = (
+                git_path.parent.parent
+                if git_path.parent.name.lower() in {"bin", "cmd"}
+                else git_path.parent
+            )
+            candidates.extend([
+                str(git_root / "bin" / "bash.exe"),
+                str(git_root / "usr" / "bin" / "bash.exe"),
+            ])
         candidates.extend([
             r"C:\Program Files\Git\bin\bash.exe",
             r"C:\Program Files\Git\usr\bin\bash.exe",
@@ -181,17 +387,52 @@ def _find_usable_bash() -> str | None:
                 str(Path(local_appdata) / "Programs" / "Git" / "bin" / "bash.exe"),
                 str(Path(local_appdata) / "Programs" / "Git" / "usr" / "bin" / "bash.exe"),
             ])
+        found = shutil.which("bash")
+        if found:
+            candidates.append(found)
+    else:
+        found = shutil.which("bash")
+        if found:
+            candidates.append(found)
 
     seen: set[str] = set()
     for bash in candidates:
-        if not bash or bash in seen:
+        identity = os.path.normcase(os.path.normpath(bash)) if platform.system() == "Windows" else bash
+        if not bash or identity in seen:
             continue
-        seen.add(bash)
-        if not Path(bash).exists() and shutil.which(bash) is None:
+        seen.add(identity)
+        bash_path = Path(bash)
+        is_absolute = (
+            PureWindowsPath(bash).is_absolute()
+            if platform.system() == "Windows"
+            else bash_path.is_absolute()
+        )
+        if is_absolute:
+            if not bash_path.exists():
+                continue
+        elif shutil.which(bash) is None:
             continue
         try:
+            if platform.system() == "Windows":
+                # Validate both the shell dialect and the exact path syntax the
+                # resolver will receive.  This rejects a working WSL bash.exe
+                # instead of discovering the mismatch during model rollback.
+                command = (
+                    'case "$(uname -s 2>/dev/null)" in '
+                    'MINGW*|MSYS*) test -d "$1" && printf ok ;; '
+                    '*) exit 64 ;; esac'
+                )
+                probe = [
+                    bash,
+                    "-lc",
+                    command,
+                    "ods-bash-probe",
+                    _to_bash_path(INSTALL_DIR.resolve()),
+                ]
+            else:
+                probe = [bash, "-lc", "printf ok"]
             result = subprocess.run(
-                [bash, "-lc", "printf ok"],
+                probe,
                 capture_output=True, text=True, timeout=5,
             )
         except (OSError, subprocess.SubprocessError):
@@ -208,14 +449,1523 @@ _model_download_lock = threading.Lock()
 _model_download_thread: threading.Thread | None = None
 _model_download_proc: subprocess.Popen | None = None
 _model_download_cancel = threading.Event()
-# Model activation lock — prevent concurrent .env writes and Docker restarts
-_model_activate_lock = threading.Lock()
+_model_download_cancelable = False
+_model_status_lock = threading.Lock()
+_model_artifact_verification_cache_lock = threading.Lock()
+_model_artifact_verification_cache: dict[
+    str, tuple[tuple[object, ...], bytes]
+] = {}
+_model_artifact_sample_key = secrets.token_bytes(32)
+_MODEL_ARTIFACT_SAMPLE_BLOCK_BYTES = 4096
+_MODEL_ARTIFACT_SAMPLE_COUNT = 32
+_MODEL_ARTIFACT_FULL_SAMPLE_BYTES = 1024 * 1024
+# Model lifecycle ownership serializes operations that read or mutate model
+# artifacts, active routing, or the runtime containers. Keep the historical
+# activation-lock name as an alias because env updates use the same boundary.
+_model_lifecycle_lock = threading.Lock()
+_model_activate_lock = _model_lifecycle_lock
+_model_lifecycle_state_lock = threading.Lock()
+_model_lifecycle_operation: str | None = None
+_model_lifecycle_target: str | None = None
+_model_activation_target: str | None = None
+_model_status_verify_thread: threading.Thread | None = None
+_switchboard_initial_verify_lock = threading.Lock()
+_switchboard_initial_verify_thread: threading.Thread | None = None
+_switchboard_initial_verify_cancel = threading.Event()
 # Update lock/state: only one background ods-update run at a time.
 _update_lock = threading.Lock()
 _update_status_lock = threading.Lock()
 _update_thread: threading.Thread | None = None
 _update_usable_bash: str | bool | None = None
 _usable_bash: str | bool | None = None
+_setup_state_lock = threading.Lock()
+
+
+def _model_download_thread_alive() -> bool:
+    thread = _model_download_thread
+    return bool(thread is not None and thread.is_alive())
+
+
+def _begin_model_lifecycle(operation: str, target: str = "") -> tuple[bool, dict]:
+    """Claim the process-wide model lifecycle boundary without waiting."""
+    global _model_lifecycle_operation, _model_lifecycle_target
+    with _model_lifecycle_state_lock:
+        if not _model_lifecycle_lock.acquire(blocking=False):
+            return False, {
+                "operation": _model_lifecycle_operation,
+                "target": _model_lifecycle_target,
+            }
+        _model_lifecycle_operation = operation
+        _model_lifecycle_target = target or None
+        return True, {"operation": operation, "target": target or None}
+
+
+def _end_model_lifecycle(operation: str) -> None:
+    """Release lifecycle ownership held by ``operation``."""
+    global _model_lifecycle_operation, _model_lifecycle_target
+    with _model_lifecycle_state_lock:
+        if _model_lifecycle_operation != operation:
+            logger.error(
+                "Model lifecycle release mismatch: owner=%s releaser=%s",
+                _model_lifecycle_operation,
+                operation,
+            )
+        _model_lifecycle_operation = None
+        _model_lifecycle_target = None
+        _model_lifecycle_lock.release()
+
+
+def _model_lifecycle_conflict(requested_operation: str, active: dict) -> dict:
+    active_operation = active.get("operation") or "another lifecycle operation"
+    payload = {
+        "error": (
+            f"Cannot start {requested_operation} while {active_operation} is in progress"
+        ),
+        "code": "model_lifecycle_busy",
+        "activeOperation": active.get("operation"),
+        "activeTarget": active.get("target"),
+    }
+    return payload
+
+
+def _model_lifecycle_status() -> dict:
+    """Return the currently-owned model lifecycle operation, if any."""
+    with _model_lifecycle_state_lock:
+        operation = _model_lifecycle_operation
+        target = _model_lifecycle_target
+        activation_target = _model_activation_target
+    if not operation:
+        return {}
+    payload = {
+        "lifecycleActive": True,
+        "activeOperation": operation,
+        "activeTarget": target,
+    }
+    if operation == "model_activation":
+        payload["activeModelId"] = activation_target or target
+    else:
+        payload["activeModelId"] = None
+    return payload
+
+
+def _prepare_initial_switchboard_verification() -> bool:
+    """Reset route-proof cancellation only while no lifecycle owner exists."""
+    with _model_lifecycle_state_lock:
+        if _model_lifecycle_operation:
+            _switchboard_initial_verify_cancel.set()
+            return False
+        _switchboard_initial_verify_cancel.clear()
+        return True
+
+
+def _begin_model_activation(model_id: str) -> tuple[bool, str | None]:
+    """Atomically acquire activation ownership and publish its target."""
+    global _model_activation_target
+    acquired, active = _begin_model_lifecycle("model_activation", model_id)
+    if not acquired:
+        active_target = active.get("target")
+        return False, active_target if active.get("operation") == "model_activation" else None
+    # Initial route reconstruction is observational work. Once an explicit
+    # activation owns the lifecycle it must stop probing/warming the previous
+    # route, or those requests can race and starve the selected model load.
+    _switchboard_initial_verify_cancel.set()
+    with _model_lifecycle_state_lock:
+        _model_activation_target = model_id
+        return True, model_id
+
+
+def _end_model_activation() -> None:
+    """Clear activation ownership before making the lock available again."""
+    global _model_activation_target
+    with _model_lifecycle_state_lock:
+        _model_activation_target = None
+    _end_model_lifecycle("model_activation")
+
+
+def _download_status_model_token(value: object) -> str:
+    """Return the catalog filename embedded in a progress label."""
+    return str(value or "").split(" (", 1)[0].strip()
+
+
+def _format_curl_download_error(returncode: int | None, stderr_text: object) -> str:
+    """Return a bounded user-facing curl failure with the useful server reason."""
+    message = f"curl exited with code {returncode}"
+    details = str(stderr_text or "").strip()
+    if not details:
+        return message
+    details = " ".join(details.split())
+    if len(details) > 500:
+        details = details[:497].rstrip() + "..."
+    return f"{message}: {details}"
+
+
+_DEFAULT_MODEL_DOWNLOAD_HOSTS = frozenset({
+    "huggingface.co",
+    "www.huggingface.co",
+    "hf.co",
+})
+_MODEL_DOWNLOAD_HOSTS_ENV = "ODS_MODEL_DOWNLOAD_ALLOWED_HOSTS"
+
+
+def _model_download_allowed_hosts() -> frozenset[str]:
+    raw = os.environ.get(_MODEL_DOWNLOAD_HOSTS_ENV, "").strip()
+    if not raw:
+        raw = load_env(INSTALL_DIR / ".env").get(_MODEL_DOWNLOAD_HOSTS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_MODEL_DOWNLOAD_HOSTS
+    return frozenset(
+        host.lower()
+        for host in re.split(r"[\s,]+", raw)
+        if host
+    )
+
+
+def _model_download_url_error(url: object) -> str:
+    """Return a policy error for an unsafe model artifact URL."""
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return "Model artifact URL is malformed"
+    if parsed.scheme.lower() != "https":
+        return "Model artifact URL must use HTTPS"
+    if host not in _model_download_allowed_hosts():
+        return (
+            f"Model artifact host '{host or '(missing)'}' is not allowed; "
+            f"configure {_MODEL_DOWNLOAD_HOSTS_ENV} to permit it"
+        )
+    return ""
+
+
+def _parse_huggingface_resolve_url(url: object) -> tuple[str, str, str] | None:
+    """Return repo_id, revision, and filename for a Hugging Face resolve URL."""
+    if _model_download_url_error(url):
+        return None
+    parsed = urlparse(str(url or "").strip())
+    parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) < 5 or parts[2] != "resolve":
+        return None
+    repo_id = f"{parts[0]}/{parts[1]}"
+    revision = parts[3]
+    filename = "/".join(parts[4:])
+    if not repo_id or not revision or not filename:
+        return None
+    return repo_id, revision, filename
+
+
+def _positive_int_env(name: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if value < minimum:
+        return minimum
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
+
+
+def _download_huggingface_artifact(
+    part_url: str,
+    part_tmp: Path,
+    cancel_event: threading.Event,
+    *,
+    status_path: Path | None = None,
+    status_label: str = "",
+    part_total: int = 0,
+    status_error: str = "",
+) -> tuple[bool, str]:
+    """Download a Hugging Face artifact with huggingface_hub for Xet-backed files."""
+    global _model_download_proc
+    parsed = _parse_huggingface_resolve_url(part_url)
+    if parsed is None:
+        return False, "not a Hugging Face resolve URL"
+
+    repo_id, revision, filename = parsed
+    cache_dir = INSTALL_DIR / "data" / "hf-cache"
+    fallback_timeout = _positive_int_env(
+        "ODS_HF_HUB_FALLBACK_TIMEOUT_SECONDS",
+        2700,
+        minimum=30,
+        maximum=14400,
+    )
+    heartbeat_seconds = _positive_int_env(
+        "ODS_HF_HUB_FALLBACK_STATUS_SECONDS",
+        10,
+        minimum=2,
+        maximum=120,
+    )
+    response_timeout = _positive_int_env(
+        "ODS_HF_HUB_RESPONSE_TIMEOUT_SECONDS",
+        30,
+        minimum=10,
+        maximum=300,
+    )
+    code = r'''
+import shutil
+import sys
+from pathlib import Path
+
+repo_id, revision, filename, dest, cache_dir = sys.argv[1:6]
+try:
+    from huggingface_hub import hf_hub_download
+except Exception as exc:
+    print(
+        "huggingface_hub is not installed; install with: "
+        "python -m pip install 'huggingface_hub[hf_xet]'",
+        file=sys.stderr,
+    )
+    raise
+
+path = hf_hub_download(
+    repo_id=repo_id,
+    filename=filename,
+    revision=revision,
+    cache_dir=cache_dir,
+    local_files_only=False,
+)
+dest_path = Path(dest)
+dest_path.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(path, dest_path)
+'''
+    cmd = [
+        sys.executable,
+        "-c",
+        code,
+        repo_id,
+        revision,
+        filename,
+        str(part_tmp),
+        str(cache_dir),
+    ]
+    try:
+        child_env = os.environ.copy()
+        persisted_hf_token = load_env(INSTALL_DIR / ".env").get("HF_TOKEN", "").strip()
+        if persisted_hf_token and not child_env.get("HF_TOKEN"):
+            child_env["HF_TOKEN"] = persisted_hf_token
+        child_env.setdefault("HF_HUB_ETAG_TIMEOUT", str(response_timeout))
+        child_env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", str(response_timeout))
+        logger.info(
+            "Model download falling back to Hugging Face Hub for %s from %s",
+            filename,
+            repo_id,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+        )
+        _model_download_proc = proc
+        stop_status = threading.Event()
+        heartbeat_thread = None
+
+        if status_path is not None:
+            label = status_label or Path(filename).name
+            status_message = (
+                f"{status_error}; Hugging Face Hub fallback active"
+                if status_error
+                else "Hugging Face Hub fallback active"
+            )
+
+            def _heartbeat_status() -> None:
+                while not stop_status.is_set():
+                    if cancel_event.is_set():
+                        try:
+                            proc.kill()
+                        except (OSError, AttributeError):
+                            pass
+                    try:
+                        current = part_tmp.stat().st_size if part_tmp.exists() else 0
+                    except OSError:
+                        current = 0
+                    _write_model_status(
+                        status_path,
+                        "downloading",
+                        label,
+                        current,
+                        part_total,
+                        status_message,
+                    )
+                    stop_status.wait(heartbeat_seconds)
+
+            heartbeat_thread = threading.Thread(target=_heartbeat_status, daemon=True)
+            heartbeat_thread.start()
+        timed_out = False
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=fallback_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            timeout_error = f"Hugging Face Hub fallback timed out after {fallback_timeout}s"
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=5)
+                stderr_text = stderr_text or timeout_error
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                stdout_text, stderr_text = "", timeout_error
+        finally:
+            stop_status.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=1)
+            _model_download_proc = None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Hugging Face Hub fallback could not start: {exc}"
+
+    if cancel_event.is_set():
+        return False, "Download cancelled by user"
+    if timed_out:
+        logger.warning("Model download Hugging Face Hub fallback timed out for %s", filename)
+        return False, stderr_text or f"Hugging Face Hub fallback timed out after {fallback_timeout}s"
+    if proc.returncode == 0 and _model_file_ready(part_tmp):
+        return True, ""
+    details = stderr_text or stdout_text
+    if proc.returncode == 0:
+        return False, "Hugging Face Hub fallback finished but model file is missing or empty"
+    return False, _format_curl_download_error(proc.returncode, details).replace(
+        "curl exited",
+        "Hugging Face Hub fallback exited",
+        1,
+    )
+
+
+def _artifact_expected_size(metadata: dict) -> int | None:
+    """Return an exact catalog byte size when one is available."""
+    for key in ("size_bytes", "expected_size_bytes", "file_size_bytes"):
+        raw = metadata.get(key)
+        if isinstance(raw, bool) or raw in (None, ""):
+            continue
+        try:
+            size = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if size > 0:
+            return size
+    return None
+
+
+def _model_download_manifest(model: dict) -> dict | None:
+    """Build the complete integrity manifest for one catalog model."""
+    gguf_file = str(model.get("gguf_file") or "").strip()
+    if not gguf_file:
+        return None
+
+    raw_parts = model.get("gguf_parts")
+    artifacts = []
+    if isinstance(raw_parts, list) and raw_parts:
+        for raw_part in raw_parts:
+            if not isinstance(raw_part, dict):
+                return None
+            filename = str(raw_part.get("file") or "").strip()
+            url = str(raw_part.get("url") or "").strip()
+            if not filename or not url:
+                return None
+            artifacts.append({
+                "file": filename,
+                "url": url,
+                "sha256": str(raw_part.get("sha256") or "").strip().lower(),
+                "size_bytes": _artifact_expected_size(raw_part),
+            })
+    else:
+        url = str(model.get("gguf_url") or "").strip()
+        if not url:
+            return None
+        artifacts.append({
+            "file": gguf_file,
+            "url": url,
+            "sha256": str(model.get("gguf_sha256") or "").strip().lower(),
+            "size_bytes": _artifact_expected_size(model),
+        })
+
+    filenames = [artifact["file"] for artifact in artifacts]
+    if gguf_file not in filenames or len(filenames) != len(set(filenames)):
+        return None
+    return {"gguf_file": gguf_file, "artifacts": artifacts}
+
+
+def _load_model_library_records() -> list[dict]:
+    """Load curated models plus the dashboard's integrity-pinned Hub imports."""
+    catalog_path = INSTALL_DIR / "config" / "model-library.json"
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+        raise RuntimeError("Model catalog unavailable") from exc
+    curated = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(curated, list) or not all(isinstance(item, dict) for item in curated):
+        raise RuntimeError("Model catalog unavailable")
+
+    merged = list(curated)
+    seen_ids = {str(item.get("id") or "") for item in curated}
+    seen_files = {str(item.get("gguf_file") or "").lower() for item in curated}
+    imported_path = INSTALL_DIR / "data" / "model-imports.json"
+    if not imported_path.exists():
+        return merged
+    try:
+        imported_payload = json.loads(imported_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Model import registry unavailable: {exc}") from exc
+    imported = imported_payload.get("models") if isinstance(imported_payload, dict) else None
+    if not isinstance(imported, list) or not all(isinstance(item, dict) for item in imported):
+        raise RuntimeError("Model import registry must contain a models array of objects")
+
+    for item in imported:
+        model_id = str(item.get("id") or "")
+        filename = str(item.get("gguf_file") or "").lower()
+        if item.get("source") != "huggingface" or not model_id or not filename:
+            raise RuntimeError("Model import registry contains an invalid Hugging Face record")
+        if model_id in seen_ids or filename in seen_files:
+            raise RuntimeError("Model import registry collides with an existing model")
+        if _model_download_manifest(item) is None:
+            raise RuntimeError(f"Model import registry contains an invalid manifest for {model_id}")
+        merged.append(item)
+        seen_ids.add(model_id)
+        seen_files.add(filename)
+    return merged
+
+
+def _positive_number(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _model_weight_size_mb(model: dict, target: Path) -> int:
+    """Return the complete local GGUF weight size, including split parts."""
+    actual_bytes = 0
+    manifest = _model_download_manifest(model)
+    if manifest is not None:
+        models_dir = target.parent
+        for artifact in manifest["artifacts"]:
+            artifact_path = _safe_model_artifact_path(models_dir, artifact["file"])
+            if artifact_path is not None and artifact_path.is_file():
+                actual_bytes += artifact_path.stat().st_size
+    if actual_bytes <= 0:
+        actual_bytes = target.stat().st_size
+
+    actual_mb = max(1, (actual_bytes + (1024 * 1024) - 1) // (1024 * 1024))
+    declared_size_mb = _positive_number(model.get("size_mb"))
+    return max(actual_mb, int(declared_size_mb or 0))
+
+
+def _target_model_vram_budget_mb(
+    model: dict,
+    target: Path,
+    *,
+    context_length: int | None = None,
+    runtime_profile: dict | None = None,
+) -> int:
+    """Return a conservative GPU allocation budget for one local GGUF.
+
+    The dashboard selector and activation planner share the same selected-
+    context KV/runtime estimate. Hub imports and unknown local GGUF files keep
+    their additional conservative reserve because their metadata is untrusted.
+    """
+    weight_mb = _model_weight_size_mb(model, target)
+    shared_required_mb = int(
+        required_model_memory_gb(
+            model,
+            context_length=context_length,
+            weight_size_mb=weight_mb,
+            runtime_profile=runtime_profile,
+        )
+        * 1024
+        + 0.999
+    )
+    declared_vram_gb = _positive_number(model.get("vram_required_gb"))
+    if (
+        declared_vram_gb is not None
+        and model.get("source") != "huggingface"
+        and not model.get("local")
+    ):
+        return max(weight_mb, shared_required_mb)
+
+    estimated_mb = weight_mb + max(2048, int(weight_mb * 0.35 + 0.999)) + 1024
+    return max(estimated_mb, shared_required_mb)
+
+
+def _is_wsl_linux() -> bool:
+    if platform.system() != "Linux":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        release = platform.release()
+    except OSError:
+        release = ""
+    return "microsoft" in release.casefold()
+
+
+def _nvidia_mig_topology_is_explicit(topology: dict) -> bool:
+    if not topology.get("mig_enabled"):
+        return True
+    gpus = topology.get("gpus")
+    return bool(gpus) and all(
+        isinstance(gpu, dict)
+        and gpu.get("mig_instance") is True
+        and str(gpu.get("uuid") or "").startswith("MIG-")
+        and _positive_number(gpu.get("memory_gb")) is not None
+        for gpu in gpus
+    )
+
+
+def _decode_gpu_assignment(value: object) -> dict | None:
+    encoded = str(value or "").strip()
+    if not encoded:
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        assignment = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        return None
+    root = assignment.get("gpu_assignment") if isinstance(assignment, dict) else None
+    services = root.get("services") if isinstance(root, dict) else None
+    llama = services.get("llama_server") if isinstance(services, dict) else None
+    gpus = llama.get("gpus") if isinstance(llama, dict) else None
+    if not isinstance(gpus, list) or not all(isinstance(item, str) and item for item in gpus):
+        return None
+    if len(gpus) != len(set(gpus)):
+        return None
+    return assignment
+
+
+def _legacy_nvidia_gpu_assignment(env: dict, topology: dict) -> dict | None:
+    """Build the persisted assignment shape used before assignment JSON existed."""
+    raw_llama_gpus = str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+    if not raw_llama_gpus:
+        return None
+    index_to_uuid = {
+        str(gpu.get("index")): str(gpu.get("uuid") or "").strip()
+        for gpu in topology.get("gpus") or []
+        if isinstance(gpu, dict) and str(gpu.get("uuid") or "").strip()
+    }
+    llama_gpus = [
+        index_to_uuid.get(item.strip(), item.strip())
+        for item in raw_llama_gpus.split(",")
+        if item.strip()
+    ]
+    if not llama_gpus or len(llama_gpus) != len(set(llama_gpus)):
+        raise RuntimeError(
+            "Legacy llama GPU assignment is invalid; run 'ods gpu reassign --auto'"
+        )
+
+    index_by_uuid = {
+        str(gpu.get("uuid") or "").strip(): gpu.get("index")
+        for gpu in topology.get("gpus") or []
+        if isinstance(gpu, dict)
+    }
+    split_mode = str(env.get("LLAMA_ARG_SPLIT_MODE") or "none").strip().lower()
+    parallelism_mode = {"row": "tensor", "layer": "pipeline"}.get(split_mode, "none")
+    llama_service = {
+        "gpus": llama_gpus,
+        "gpu_indices": [index_by_uuid.get(uuid) for uuid in llama_gpus],
+        "parallelism": {
+            "mode": parallelism_mode,
+            "tensor_parallel_size": len(llama_gpus) if parallelism_mode == "tensor" else 1,
+            "pipeline_parallel_size": (
+                len(llama_gpus) if parallelism_mode == "pipeline" else 1
+            ),
+            "gpu_memory_utilization": 0.95,
+        },
+    }
+    tensor_split = [
+        token.strip()
+        for token in str(env.get("LLAMA_ARG_TENSOR_SPLIT") or "").split(",")
+        if token.strip()
+    ]
+    if len(tensor_split) == len(llama_gpus):
+        try:
+            parsed_split = [float(token) for token in tensor_split]
+        except ValueError:
+            parsed_split = []
+        if parsed_split and all(math.isfinite(value) and value > 0 for value in parsed_split):
+            llama_service["parallelism"]["tensor_split"] = parsed_split
+
+    services = {"llama_server": llama_service}
+    for service, env_key in (
+        ("whisper", "WHISPER_GPU_UUID"),
+        ("comfyui", "COMFYUI_GPU_UUID"),
+        ("embeddings", "EMBEDDINGS_GPU_UUID"),
+    ):
+        uuid = str(env.get(env_key) or "").strip()
+        if uuid:
+            services[service] = {
+                "gpus": [uuid],
+                "gpu_indices": [index_by_uuid.get(uuid)],
+            }
+    return {
+        "gpu_assignment": {
+            "version": "1.0",
+            "strategy": "colocated",
+            "services": services,
+        }
+    }
+
+
+def _gpu_capacity_by_uuid(topology: dict) -> dict[str, int]:
+    capacities: dict[str, int] = {}
+    for gpu in topology.get("gpus") or []:
+        if not isinstance(gpu, dict):
+            continue
+        uuid = str(gpu.get("uuid") or "").strip()
+        memory_gb = _positive_number(gpu.get("memory_gb"))
+        if uuid and memory_gb is not None:
+            capacities[uuid] = int(memory_gb * 1024)
+    return capacities
+
+
+def _run_gpu_planner(topology: dict, required_mb: int) -> dict:
+    planner = INSTALL_DIR / "scripts" / "assign_gpus.py"
+    if not planner.is_file():
+        raise RuntimeError(f"GPU assignment planner is missing: {planner}")
+
+    # Runtime allocations make memory_free_gb stale and include the model being
+    # replaced. Plan against physical capacity; target headroom is already part
+    # of required_mb and the activation health proof remains authoritative.
+    planner_topology = json.loads(json.dumps(topology))
+    for gpu in planner_topology.get("gpus") or []:
+        if isinstance(gpu, dict):
+            gpu["memory_free_gb"] = gpu.get("memory_gb")
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".json",
+        delete=False,
+    ) as handle:
+        json.dump(planner_topology, handle)
+        topology_path = Path(handle.name)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(planner),
+                "--topology",
+                str(topology_path),
+                "--model-size",
+                str(required_mb),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        topology_path.unlink(missing_ok=True)
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"GPU assignment planner rejected the target model: {detail[-500:]}")
+    try:
+        planned = json.loads(result.stdout)
+        llama = planned["gpu_assignment"]["services"]["llama_server"]
+        planned_gpus = llama["gpus"]
+        parallelism = llama["parallelism"]
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("GPU assignment planner returned an invalid contract") from exc
+    if not isinstance(planned_gpus, list) or not planned_gpus:
+        raise RuntimeError("GPU assignment planner returned no llama-server GPUs")
+    if not isinstance(parallelism, dict):
+        raise RuntimeError("GPU assignment planner omitted llama parallelism")
+    return planned
+
+
+def _run_nvidia_gpu_planner(topology: dict, required_mb: int) -> dict:
+    """Preserve the NVIDIA safety-test hook over the shared planner."""
+    return _run_gpu_planner(topology, required_mb)
+
+
+def _build_model_gpu_assignment_plan(
+    current_assignment: dict,
+    topology: dict,
+    model: dict,
+    target: Path,
+    *,
+    context_length: int | None = None,
+    runtime_profile: dict | None = None,
+) -> dict | None:
+    """Return a validated llama GPU expansion while preserving other services."""
+    capacities = _gpu_capacity_by_uuid(topology)
+    if len(capacities) < 2:
+        raise RuntimeError("Multi-GPU topology does not contain usable GPU capacities")
+
+    current_llama = current_assignment["gpu_assignment"]["services"]["llama_server"]
+    current_gpus = current_llama["gpus"]
+    missing = [uuid for uuid in current_gpus if uuid not in capacities]
+    if missing:
+        raise RuntimeError(
+            "Persisted llama GPU assignment references missing devices; "
+            "run 'ods gpu reassign --auto'"
+        )
+
+    required_mb = _target_model_vram_budget_mb(
+        model,
+        target,
+        context_length=context_length,
+        runtime_profile=runtime_profile,
+    )
+    current_capacity_mb = sum(capacities[uuid] for uuid in current_gpus)
+    if current_capacity_mb >= required_mb:
+        return None
+    if str(current_assignment["gpu_assignment"].get("strategy") or "").lower() == "manual":
+        raise RuntimeError(
+            "The manual llama GPU assignment is too small for this model; "
+            "run 'ods gpu reassign --manual' to choose a larger set"
+        )
+
+    planned = _run_gpu_planner(topology, required_mb)
+    planned_llama = planned["gpu_assignment"]["services"]["llama_server"]
+    planned_gpus = planned_llama["gpus"]
+    unknown = [uuid for uuid in planned_gpus if uuid not in capacities]
+    if unknown:
+        raise RuntimeError("GPU assignment planner selected devices outside the live topology")
+    planned_capacity_mb = sum(capacities[uuid] for uuid in planned_gpus)
+    if planned_capacity_mb < required_mb:
+        raise RuntimeError(
+            f"Target model needs about {required_mb} MiB of GPU capacity, but "
+            f"the planner assigned only {planned_capacity_mb} MiB"
+        )
+
+    merged = json.loads(json.dumps(current_assignment))
+    merged_root = merged["gpu_assignment"]
+    merged_root["services"]["llama_server"] = planned_llama
+    auxiliary_gpus = {
+        uuid
+        for name, service in merged_root["services"].items()
+        if name != "llama_server" and isinstance(service, dict)
+        for uuid in service.get("gpus") or []
+    }
+    merged_root["strategy"] = (
+        "colocated" if auxiliary_gpus.intersection(planned_gpus) else "dedicated"
+    )
+
+    mode = str((planned_llama.get("parallelism") or {}).get("mode") or "none")
+    split_mode = {
+        "tensor": "row",
+        "hybrid": "row",
+        "pipeline": "layer",
+    }.get(mode, "none")
+    tensor_split = (planned_llama.get("parallelism") or {}).get("tensor_split")
+    if not isinstance(tensor_split, list) or len(tensor_split) != len(planned_gpus):
+        # In layer/pipeline mode an empty split lets llama.cpp fit layers to
+        # each device's live free memory. Reusing the old split can leave a
+        # newly added device idle and over-allocate another one.
+        tensor_split = []
+    gpu_indices = planned_llama.get("gpu_indices") or []
+    if (
+        len(gpu_indices) != len(planned_gpus)
+        or len(set(gpu_indices)) != len(gpu_indices)
+        or not all(isinstance(index, int) and index >= 0 for index in gpu_indices)
+    ):
+        raise RuntimeError("GPU assignment planner returned invalid device indices")
+
+    encoded = base64.b64encode(
+        json.dumps(merged, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    return {
+        "env_updates": {
+            "GPU_ASSIGNMENT_JSON_B64": encoded,
+            "LLAMA_SERVER_GPU_UUIDS": ",".join(planned_gpus),
+            "LLAMA_SERVER_GPU_INDICES": ",".join(str(index) for index in gpu_indices),
+            "LLAMA_ARG_SPLIT_MODE": split_mode,
+            "LLAMA_ARG_TENSOR_SPLIT": ",".join(str(value) for value in tensor_split),
+        },
+        "env_removals": [],
+        "previous_gpus": list(current_gpus),
+        "planned_gpus": list(planned_gpus),
+        "required_mb": required_mb,
+        "planned_capacity_mb": planned_capacity_mb,
+        "split_mode": split_mode,
+        "tensor_split": tensor_split,
+    }
+
+
+def _plan_nvidia_model_gpu_assignment(
+    env: dict,
+    model: dict,
+    target: Path,
+    *,
+    context_length: int | None = None,
+    runtime_profile: dict | None = None,
+) -> dict | None:
+    """Expand a persisted NVIDIA llama assignment when the target needs it.
+
+    The plan is pure with respect to persisted state. The caller folds the
+    returned env updates into the model activation transaction, so model and
+    GPU assignment commit or roll back together.
+    """
+    if str(env.get("GPU_BACKEND") or "").lower() != "nvidia":
+        return None
+    try:
+        gpu_count = int(env.get("GPU_COUNT") or 1)
+    except (TypeError, ValueError):
+        return None
+    if gpu_count <= 1:
+        return None
+    if _is_wsl_linux():
+        return None
+
+    encoded_assignment = str(env.get("GPU_ASSIGNMENT_JSON_B64") or "").strip()
+    current_assignment = _decode_gpu_assignment(encoded_assignment)
+    if current_assignment is None:
+        if encoded_assignment:
+            raise RuntimeError(
+                "Persisted GPU assignment is malformed; run 'ods gpu reassign --auto'"
+            )
+        legacy_devices = str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+        if not legacy_devices:
+            # Without a persisted or legacy restriction, the NVIDIA Compose
+            # overlay exposes every GPU and no expansion is required.
+            return None
+        if legacy_devices.lower() in {"all", "none", "void"}:
+            # These are valid NVIDIA container-runtime controls rather than
+            # UUID lists. Respect the operator's explicit visibility policy.
+            return None
+
+    topology_path = INSTALL_DIR / "config" / "gpu-topology.json"
+    try:
+        topology = json.loads(topology_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Multi-GPU topology is unavailable: {exc}") from exc
+    if str(topology.get("vendor") or "").lower() != "nvidia":
+        raise RuntimeError("Multi-GPU topology does not describe NVIDIA devices")
+    if not _nvidia_mig_topology_is_explicit(topology):
+        raise RuntimeError(
+            "Automatic GPU replanning is disabled on NVIDIA MIG hosts until "
+            "the topology describes assignable MIG instances"
+        )
+    capacities = _gpu_capacity_by_uuid(topology)
+    if len(capacities) < 2:
+        raise RuntimeError("Multi-GPU topology does not contain usable NVIDIA capacities")
+    if current_assignment is None:
+        current_assignment = _legacy_nvidia_gpu_assignment(env, topology)
+        if current_assignment is None:  # Defensive: restriction checked above.
+            raise RuntimeError("Legacy llama GPU assignment could not be recovered")
+
+    current_llama = current_assignment["gpu_assignment"]["services"]["llama_server"]
+    current_gpus = current_llama["gpus"]
+    missing = [uuid for uuid in current_gpus if uuid not in capacities]
+    if missing:
+        raise RuntimeError(
+            "Persisted llama GPU assignment references missing devices; "
+            "run 'ods gpu reassign --auto'"
+        )
+
+    required_mb = _target_model_vram_budget_mb(
+        model,
+        target,
+        context_length=context_length,
+        runtime_profile=runtime_profile,
+    )
+    current_capacity_mb = sum(capacities[uuid] for uuid in current_gpus)
+    if current_capacity_mb >= required_mb:
+        return None
+    if str(current_assignment["gpu_assignment"].get("strategy") or "").lower() == "manual":
+        raise RuntimeError(
+            "The manual llama GPU assignment is too small for this model; "
+            "run 'ods gpu reassign --manual' to choose a larger set"
+        )
+
+    planned = _run_nvidia_gpu_planner(topology, required_mb)
+    planned_llama = planned["gpu_assignment"]["services"]["llama_server"]
+    planned_gpus = planned_llama["gpus"]
+    unknown = [uuid for uuid in planned_gpus if uuid not in capacities]
+    if unknown:
+        raise RuntimeError("GPU assignment planner selected devices outside the live topology")
+    planned_capacity_mb = sum(capacities[uuid] for uuid in planned_gpus)
+    if planned_capacity_mb < required_mb:
+        raise RuntimeError(
+            f"Target model needs about {required_mb} MiB of GPU capacity, but "
+            f"the planner assigned only {planned_capacity_mb} MiB"
+        )
+
+    merged = json.loads(json.dumps(current_assignment))
+    merged_root = merged["gpu_assignment"]
+    merged_root["services"]["llama_server"] = planned_llama
+    auxiliary_gpus = {
+        uuid
+        for name, service in merged_root["services"].items()
+        if name != "llama_server" and isinstance(service, dict)
+        for uuid in service.get("gpus") or []
+    }
+    merged_root["strategy"] = (
+        "colocated" if auxiliary_gpus.intersection(planned_gpus) else "dedicated"
+    )
+
+    mode = str((planned_llama.get("parallelism") or {}).get("mode") or "none")
+    split_mode = {
+        "tensor": "row",
+        "hybrid": "row",
+        "pipeline": "layer",
+    }.get(mode, "none")
+    tensor_split = (planned_llama.get("parallelism") or {}).get("tensor_split")
+    if not isinstance(tensor_split, list) or len(tensor_split) != len(planned_gpus):
+        # In layer/pipeline mode an empty split lets llama.cpp fit layers to
+        # each device's live free memory. Reusing the old two-device split (or
+        # forcing equal weights on heterogeneous GPUs) can leave a newly added
+        # device idle and over-allocate another one.
+        tensor_split = []
+    gpu_indices = planned_llama.get("gpu_indices") or []
+
+    encoded = base64.b64encode(
+        json.dumps(merged, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    return {
+        "env_updates": {
+            "GPU_ASSIGNMENT_JSON_B64": encoded,
+            "LLAMA_SERVER_GPU_UUIDS": ",".join(planned_gpus),
+            "LLAMA_SERVER_GPU_INDICES": ",".join(str(index) for index in gpu_indices),
+            "LLAMA_ARG_SPLIT_MODE": split_mode,
+            "LLAMA_ARG_TENSOR_SPLIT": ",".join(str(value) for value in tensor_split),
+        },
+        "previous_gpus": list(current_gpus),
+        "planned_gpus": list(planned_gpus),
+        "required_mb": required_mb,
+        "planned_capacity_mb": planned_capacity_mb,
+        "split_mode": split_mode,
+        "tensor_split": tensor_split,
+    }
+
+
+def _legacy_amd_gpu_assignment(env: dict, topology: dict) -> dict | None:
+    """Recover the pre-contract ROCm index restriction as canonical UUIDs."""
+    raw_indices = str(
+        env.get("LLAMA_SERVER_GPU_INDICES")
+        or env.get("ROCR_VISIBLE_DEVICES")
+        or ""
+    ).strip()
+    raw_uuids = str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+    if not raw_indices and not raw_uuids:
+        return None
+
+    gpus = [
+        gpu
+        for gpu in topology.get("gpus") or []
+        if isinstance(gpu, dict)
+        and isinstance(gpu.get("index"), int)
+        and str(gpu.get("uuid") or "").strip()
+    ]
+    index_to_uuid = {str(gpu["index"]): str(gpu["uuid"]).strip() for gpu in gpus}
+    uuid_to_index = {uuid: int(index) for index, uuid in index_to_uuid.items()}
+
+    if raw_indices:
+        requested_indices = [token.strip() for token in raw_indices.split(",") if token.strip()]
+        if (
+            not requested_indices
+            or len(requested_indices) != len(set(requested_indices))
+            or any(token not in index_to_uuid for token in requested_indices)
+        ):
+            raise RuntimeError(
+                "Legacy ROCm GPU assignment is invalid; run 'ods gpu reassign --auto'"
+            )
+        llama_gpus = [index_to_uuid[token] for token in requested_indices]
+    else:
+        llama_gpus = [token.strip() for token in raw_uuids.split(",") if token.strip()]
+        if (
+            not llama_gpus
+            or len(llama_gpus) != len(set(llama_gpus))
+            or any(uuid not in uuid_to_index for uuid in llama_gpus)
+        ):
+            raise RuntimeError(
+                "Legacy ROCm GPU assignment is invalid; run 'ods gpu reassign --auto'"
+            )
+
+    split_mode = str(env.get("LLAMA_ARG_SPLIT_MODE") or "none").strip().lower()
+    parallelism_mode = {"row": "tensor", "layer": "pipeline"}.get(split_mode, "none")
+    llama_service = {
+        "gpus": llama_gpus,
+        "gpu_indices": [uuid_to_index[uuid] for uuid in llama_gpus],
+        "parallelism": {
+            "mode": parallelism_mode,
+            "tensor_parallel_size": len(llama_gpus) if parallelism_mode == "tensor" else 1,
+            "pipeline_parallel_size": (
+                len(llama_gpus) if parallelism_mode == "pipeline" else 1
+            ),
+            "gpu_memory_utilization": 0.95,
+        },
+    }
+    tensor_split = [
+        token.strip()
+        for token in str(env.get("LLAMA_ARG_TENSOR_SPLIT") or "").split(",")
+        if token.strip()
+    ]
+    if len(tensor_split) == len(llama_gpus):
+        try:
+            parsed_split = [float(token) for token in tensor_split]
+        except ValueError:
+            parsed_split = []
+        if parsed_split and all(math.isfinite(value) and value > 0 for value in parsed_split):
+            llama_service["parallelism"]["tensor_split"] = parsed_split
+
+    services = {"llama_server": llama_service}
+    for service, index_key, uuid_key in (
+        ("whisper", "WHISPER_GPU_INDEX", "WHISPER_GPU_UUID"),
+        ("comfyui", "COMFYUI_GPU_INDEX", "COMFYUI_GPU_UUID"),
+        ("embeddings", "EMBEDDINGS_GPU_INDEX", "EMBEDDINGS_GPU_UUID"),
+    ):
+        index_token = str(env.get(index_key) or "").strip()
+        uuid = index_to_uuid.get(index_token) or str(env.get(uuid_key) or "").strip()
+        if uuid in uuid_to_index:
+            services[service] = {
+                "gpus": [uuid],
+                "gpu_indices": [uuid_to_index[uuid]],
+            }
+    return {
+        "gpu_assignment": {
+            "version": "1.0",
+            "strategy": "colocated",
+            "services": services,
+        }
+    }
+
+
+def _amd_architecture_plan(
+    env: dict,
+    topology: dict,
+    planned_gpus: list[str],
+) -> tuple[dict[str, str], list[str]]:
+    """Keep ODS-managed ROCm architecture overrides valid for the new subset."""
+    gpu_by_uuid = {
+        str(gpu.get("uuid") or "").strip(): gpu
+        for gpu in topology.get("gpus") or []
+        if isinstance(gpu, dict) and str(gpu.get("uuid") or "").strip()
+    }
+    gfx_versions = []
+    for uuid in planned_gpus:
+        gfx = str((gpu_by_uuid.get(uuid) or {}).get("gfx_version") or "").strip().lower()
+        if not gfx or gfx in {"unknown", "null"}:
+            raise RuntimeError(
+                "ROCm topology is missing a gfx architecture for a planned GPU; "
+                "run 'ods gpu reassign --manual' or refresh hardware detection"
+            )
+        gfx_versions.append(gfx)
+
+    unique_gfx = set(gfx_versions)
+    if "gfx1151" in unique_gfx and len(unique_gfx) > 1:
+        raise RuntimeError(
+            "ODS cannot safely combine gfx1151 with a different AMD architecture "
+            "in one llama-server process; choose a compatible set with "
+            "'ods gpu reassign --manual'"
+        )
+
+    updates: dict[str, str] = {}
+    removals: list[str] = []
+    if unique_gfx == {"gfx1151"}:
+        updates["HSA_OVERRIDE_GFX_VERSION"] = "11.5.1"
+        updates["LEMONADE_LLAMACPP_ROCM_BIN"] = "/opt/llama-custom/llama-server"
+    else:
+        ods_managed_values = {
+            "HSA_OVERRIDE_GFX_VERSION": "11.5.1",
+            "LEMONADE_LLAMACPP_ROCM_BIN": "/opt/llama-custom/llama-server",
+        }
+        for key, ods_value in ods_managed_values.items():
+            if str(env.get(key) or "").strip() == ods_value:
+                removals.append(key)
+    return updates, removals
+
+
+def _plan_amd_model_gpu_assignment(
+    env: dict,
+    model: dict,
+    target: Path,
+    *,
+    context_length: int | None = None,
+    runtime_profile: dict | None = None,
+) -> dict | None:
+    """Expand a managed Linux ROCm assignment as part of model activation."""
+    if str(env.get("GPU_BACKEND") or "").lower() != "amd":
+        return None
+    if str(env.get("AMD_INFERENCE_LOCATION") or "container").lower() != "container":
+        return None
+    if str(env.get("AMD_INFERENCE_MANAGED") or "true").lower() in {"0", "false", "no"}:
+        return None
+    try:
+        gpu_count = int(env.get("GPU_COUNT") or 1)
+    except (TypeError, ValueError):
+        return None
+    if gpu_count <= 1:
+        return None
+
+    encoded_assignment = str(env.get("GPU_ASSIGNMENT_JSON_B64") or "").strip()
+    current_assignment = _decode_gpu_assignment(encoded_assignment)
+    if current_assignment is None and encoded_assignment:
+        raise RuntimeError(
+            "Persisted GPU assignment is malformed; run 'ods gpu reassign --auto'"
+        )
+
+    legacy_indices = str(
+        env.get("LLAMA_SERVER_GPU_INDICES")
+        or env.get("ROCR_VISIBLE_DEVICES")
+        or ""
+    ).strip()
+    legacy_uuids = str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+    if current_assignment is None and not legacy_indices and not legacy_uuids:
+        # Empty ROCr visibility exposes all devices, so no subset expansion is
+        # needed and an operator may intentionally be managing it externally.
+        return None
+
+    topology_path = INSTALL_DIR / "config" / "gpu-topology.json"
+    try:
+        topology = json.loads(topology_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Multi-GPU topology is unavailable: {exc}") from exc
+    if str(topology.get("vendor") or "").lower() != "amd":
+        raise RuntimeError("Multi-GPU topology does not describe AMD devices")
+
+    if current_assignment is None:
+        current_assignment = _legacy_amd_gpu_assignment(env, topology)
+        if current_assignment is None:  # Defensive: restriction checked above.
+            raise RuntimeError("Legacy ROCm GPU assignment could not be recovered")
+
+    plan = _build_model_gpu_assignment_plan(
+        current_assignment,
+        topology,
+        model,
+        target,
+        context_length=context_length,
+        runtime_profile=runtime_profile,
+    )
+    if plan is None:
+        return None
+
+    planned_indices = plan["env_updates"]["LLAMA_SERVER_GPU_INDICES"]
+    plan["env_updates"]["ROCR_VISIBLE_DEVICES"] = planned_indices
+    arch_updates, arch_removals = _amd_architecture_plan(
+        env,
+        topology,
+        plan["planned_gpus"],
+    )
+    plan["env_updates"].update(arch_updates)
+    plan["env_removals"].extend(arch_removals)
+    return plan
+
+
+def _safe_model_artifact_path(models_dir: Path, filename: object) -> Path | None:
+    """Resolve a catalog artifact while keeping it directly in models_dir."""
+    token = str(filename or "").strip()
+    if (
+        not token
+        or "\x00" in token
+        or "/" in token
+        or "\\" in token
+        or Path(token).name != token
+    ):
+        return None
+    try:
+        root = models_dir.resolve()
+        target = (models_dir / token).resolve()
+        if not target.is_relative_to(root):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return target
+
+
+def _model_artifact_sample_digest(
+    path: Path,
+    actual_size: int,
+    resolved_path: str,
+    expected_sha: str,
+) -> bytes:
+    """Return a keyed content probe for reuse of one verified full digest.
+
+    Some cross-platform filesystems expose timestamps too coarsely to detect a
+    rapid same-size rewrite.  Reusing a multi-gigabyte model SHA solely from
+    inode metadata can therefore accept changed bytes.  Keep small artifacts
+    exact and probe large ones at first/last plus per-process-secret interior
+    offsets.  A sandbox process cannot predict those offsets; any mismatch
+    discards the cached proof and falls back to the full SHA-256 verifier.
+    """
+    if actual_size <= 0:
+        raise OSError("invalid artifact size")
+    digest = hashlib.blake2b(key=_model_artifact_sample_key, digest_size=32)
+    block_size = _MODEL_ARTIFACT_SAMPLE_BLOCK_BYTES
+    if actual_size <= _MODEL_ARTIFACT_FULL_SAMPLE_BYTES:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.digest()
+
+    last_offset = max(0, actual_size - block_size)
+    offsets = {0, last_offset}
+    seed = f"{resolved_path}\0{actual_size}\0{expected_sha}".encode("utf-8")
+    for index in range(_MODEL_ARTIFACT_SAMPLE_COUNT - len(offsets)):
+        token = hashlib.blake2b(
+            seed + index.to_bytes(4, "big"),
+            key=_model_artifact_sample_key,
+            digest_size=16,
+        ).digest()
+        offsets.add(int.from_bytes(token, "big") % (last_offset + 1))
+    with path.open("rb") as handle:
+        for offset in sorted(offsets):
+            handle.seek(offset)
+            chunk = handle.read(min(block_size, actual_size - offset))
+            if not chunk:
+                raise OSError("artifact sample could not be read")
+            digest.update(offset.to_bytes(8, "big"))
+            digest.update(len(chunk).to_bytes(4, "big"))
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _verify_model_artifact(
+    path: Path,
+    artifact: dict,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Verify one model artifact against exact catalog integrity metadata."""
+    try:
+        if not path.is_file():
+            return False, "file is missing"
+        initial_stat = path.stat()
+        actual_size = initial_stat.st_size
+    except OSError as exc:
+        return False, f"file could not be inspected: {exc}"
+    if actual_size <= 0:
+        return False, "file is empty"
+
+    expected_size = artifact.get("size_bytes")
+    if expected_size is not None and actual_size != expected_size:
+        return False, f"size mismatch: expected {expected_size} bytes, got {actual_size}"
+
+    expected_sha = str(artifact.get("sha256") or "").strip().lower()
+    if expected_sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            return False, "catalog SHA256 is malformed"
+        try:
+            resolved_path = str(path.resolve(strict=True))
+        except (OSError, RuntimeError) as exc:
+            return False, f"file could not be resolved: {exc}"
+        verification_signature = (
+            initial_stat.st_dev,
+            initial_stat.st_ino,
+            initial_stat.st_size,
+            initial_stat.st_mtime_ns,
+            initial_stat.st_ctime_ns,
+            expected_size,
+            expected_sha,
+        )
+        with _model_artifact_verification_cache_lock:
+            cached_proof = _model_artifact_verification_cache.get(resolved_path)
+        if cached_proof and cached_proof[0] == verification_signature:
+            try:
+                sampled_digest = _model_artifact_sample_digest(
+                    path, actual_size, resolved_path, expected_sha,
+                )
+                sampled_stat = path.stat()
+            except OSError:
+                sampled_digest = b""
+                sampled_stat = None
+            sampled_signature = (
+                sampled_stat.st_dev,
+                sampled_stat.st_ino,
+                sampled_stat.st_size,
+                sampled_stat.st_mtime_ns,
+                sampled_stat.st_ctime_ns,
+                expected_size,
+                expected_sha,
+            ) if sampled_stat is not None else None
+            if (
+                sampled_signature == verification_signature
+                and secrets.compare_digest(sampled_digest, cached_proof[1])
+            ):
+                logger.info("Reusing verified model integrity for %s", path.name)
+                return True, ""
+            with _model_artifact_verification_cache_lock:
+                _model_artifact_verification_cache.pop(resolved_path, None)
+        digest = hashlib.sha256()
+        try:
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1048576), b""):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False, "verification cancelled"
+                    digest.update(chunk)
+        except OSError as exc:
+            return False, f"file could not be hashed: {exc}"
+        try:
+            final_stat = path.stat()
+        except OSError as exc:
+            return False, f"file could not be inspected after hashing: {exc}"
+        final_signature = (
+            final_stat.st_dev,
+            final_stat.st_ino,
+            final_stat.st_size,
+            final_stat.st_mtime_ns,
+            final_stat.st_ctime_ns,
+            expected_size,
+            expected_sha,
+        )
+        if final_signature != verification_signature:
+            with _model_artifact_verification_cache_lock:
+                _model_artifact_verification_cache.pop(resolved_path, None)
+            return False, "file changed during verification"
+        actual_sha = digest.hexdigest()
+        if actual_sha != expected_sha:
+            with _model_artifact_verification_cache_lock:
+                _model_artifact_verification_cache.pop(resolved_path, None)
+            return (
+                False,
+                f"SHA256 mismatch: expected {expected_sha[:12]}..., got {actual_sha[:12]}...",
+            )
+        try:
+            sampled_digest = _model_artifact_sample_digest(
+                path, actual_size, resolved_path, expected_sha,
+            )
+            sampled_stat = path.stat()
+        except OSError as exc:
+            return False, f"file could not be sampled after hashing: {exc}"
+        sampled_signature = (
+            sampled_stat.st_dev,
+            sampled_stat.st_ino,
+            sampled_stat.st_size,
+            sampled_stat.st_mtime_ns,
+            sampled_stat.st_ctime_ns,
+            expected_size,
+            expected_sha,
+        )
+        if sampled_signature != verification_signature:
+            return False, "file changed after verification"
+        with _model_artifact_verification_cache_lock:
+            _model_artifact_verification_cache[resolved_path] = (
+                verification_signature,
+                sampled_digest,
+            )
+    elif expected_size is None:
+        return False, "catalog has no exact size or SHA256"
+
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "verification cancelled"
+    return True, ""
+
+
+def _verify_model_manifest(
+    models_dir: Path,
+    manifest: dict,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Verify every file in a catalog model manifest."""
+    for artifact in manifest.get("artifacts", []):
+        filename = artifact.get("file", "")
+        target = _safe_model_artifact_path(models_dir, filename)
+        if target is None:
+            return False, f"unsafe catalog filename: {filename!r}"
+        valid, reason = _verify_model_artifact(target, artifact, cancel_event)
+        if not valid:
+            return False, f"{filename}: {reason}"
+    return True, ""
+
+
+def _catalog_manifest_for_status(model_label: object) -> tuple[dict | None, str]:
+    """Resolve a stale status label to its complete catalog manifest."""
+    token = _download_status_model_token(model_label)
+    try:
+        models = _load_model_library_records()
+    except RuntimeError as exc:
+        return None, str(exc)
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        manifest = _model_download_manifest(model)
+        if manifest is None:
+            continue
+        filenames = {artifact["file"] for artifact in manifest["artifacts"]}
+        if token == manifest["gguf_file"] or token in filenames:
+            return manifest, ""
+    return None, f"no catalog manifest matches {token or 'the stale download'}"
+
+
+def _read_model_status(path: Path) -> dict:
+    with _model_status_lock:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _normalize_model_download_status(status_path: Path, data: dict) -> dict:
+    """Schedule single-flight verification for status left by a dead worker."""
+    global _model_status_verify_thread
+    status = str(data.get("status") or "")
+    if status not in {"downloading", "verifying"}:
+        return data
+    if _model_download_thread_alive():
+        return data
+
+    model = _download_status_model_token(data.get("model"))
+    manifest, manifest_error = _catalog_manifest_for_status(model)
+    if manifest is None:
+        _write_model_status(
+            status_path,
+            "failed",
+            model,
+            int(data.get("bytesDownloaded") or 0),
+            int(data.get("bytesTotal") or 0),
+            data.get("error")
+            or (
+                "Model download is not running; previous download is incomplete or corrupt: "
+                f"{manifest_error}"
+            ),
+        )
+    else:
+        model = manifest["gguf_file"]
+        acquired, _active = _begin_model_lifecycle("artifact_verification", model)
+        if not acquired:
+            return data
+
+        downloaded = int(data.get("bytesDownloaded") or 0)
+        total = int(data.get("bytesTotal") or 0)
+        _write_model_status(status_path, "verifying", model, downloaded, total)
+
+        def _verify_stale_manifest() -> None:
+            try:
+                models_dir = INSTALL_DIR / "data" / "models"
+                manifest_valid, integrity_error = _verify_model_manifest(
+                    models_dir,
+                    manifest,
+                )
+                if manifest_valid:
+                    _write_model_status(status_path, "complete", model, 0, 0)
+                else:
+                    _write_model_status(
+                        status_path,
+                        "failed",
+                        model,
+                        downloaded,
+                        total,
+                        data.get("error")
+                        or (
+                            "Model download is not running; previous download is "
+                            f"incomplete or corrupt: {integrity_error}"
+                        ),
+                    )
+            except Exception as exc:
+                logger.exception("Stale model artifact verification failed")
+                _write_model_status(
+                    status_path,
+                    "failed",
+                    model,
+                    downloaded,
+                    total,
+                    f"Stale model verification failed: {exc}",
+                )
+            finally:
+                _end_model_lifecycle("artifact_verification")
+
+        try:
+            _model_status_verify_thread = threading.Thread(
+                target=_verify_stale_manifest,
+                daemon=True,
+            )
+            _model_status_verify_thread.start()
+        except Exception:
+            _end_model_lifecycle("artifact_verification")
+            raise
+    try:
+        return _read_model_status(status_path)
+    except (json.JSONDecodeError, OSError):
+        return {"status": "idle"}
 
 
 def load_env(env_path: Path) -> dict:
@@ -229,8 +1979,2613 @@ def load_env(env_path: Path) -> dict:
             continue
         if "=" in line:
             key, _, val = line.partition("=")
-            env[key.strip()] = val.strip().strip("'\"")
+            raw_value = val.strip()
+            # Match the dashboard's single-line dotenv writer without shell
+            # expansion. shlex drops bare Windows path backslashes and keeps
+            # a backslash before $ inside double quotes.
+            quoted = re.fullmatch(r'"((?:\\.|[^"\\])*)"(?:\s+#.*)?', raw_value)
+            if quoted:
+                env[key.strip()] = (
+                    quoted.group(1).replace('\\"', '"')
+                    .replace('\\$', '$').replace('\\\\', '\\')
+                )
+                continue
+            quoted = re.fullmatch(r"'([^']*)'(?:\s+#.*)?", raw_value)
+            if quoted:
+                env[key.strip()] = quoted.group(1)
+                continue
+            if raw_value[:1] not in {"'", '"'}:
+                env[key.strip()] = raw_value.split(" #", 1)[0].rstrip()
+                continue
+            # Preserve legacy concatenated shell quotes emitted by the host
+            # agent's own writer. Never evaluate substitutions or commands.
+            try:
+                parsed = shlex.split(raw_value, comments=False, posix=True)
+            except ValueError:
+                parsed = []
+            env[key.strip()] = (
+                parsed[0]
+                if len(parsed) == 1
+                else raw_value.strip("'\"")
+            )
     return env
+
+
+def _switchboard_state_path() -> Path:
+    return INSTALL_DIR / "data" / "model-state.json"
+
+
+def _pixel_share_active_route():
+    """Only locally verified identity; never an arbitrary client-chosen route."""
+    if _switchboard_state is None:
+        return None
+    path = _switchboard_state_path()
+    if _switchboard_state_needs_current_env_verification(path):
+        return None
+    doc, errors = _switchboard_state.read_state(path)
+    if errors or not isinstance(doc, dict):
+        return None
+    active = doc.get('active')
+    if not isinstance(active, dict):
+        return None
+    proof = active.get('proof', {})
+    env = load_env(INSTALL_DIR / '.env')
+    if (env.get('ODS_MODE', 'local') != 'local' or not _switchboard_state.migrate_env_identity(env)
+            or active.get('reconstructed') is True or not active.get('verifiedAt')
+            or proof.get('completion') is not True or proof.get('identity') != active.get('runtimeModelId')
+            or active.get('routeSeq') != doc.get('routeSeq') or doc['routeSeq'] > doc['seq']
+            or type(active.get('contextLength')) is not int or not 1 <= active['contextLength'] <= 10_000_000):
+        return None
+    return {key: active[key] for key in ('catalogId', 'runtimeModelId', 'routeSeq', 'contextLength', 'capabilities')}
+
+
+def _pixel_sharing_service():
+    from pixel_provider.sharing_service import SharingService
+    env = load_env(INSTALL_DIR / '.env')
+    raw_port = env.get('PIXEL_INFERENCE_PORT', '4005')
+    if not isinstance(raw_port, str) or not re.fullmatch(r'[0-9]{4,5}', raw_port):
+        from pixel_provider.store import StoreError
+        raise StoreError('invalid-sharing-port')
+    return SharingService(INSTALL_DIR, DATA_DIR, EXTENSIONS_DIR / 'pixel-inference',
+        port=int(raw_port), resolve_flags=resolve_compose_flags, invalidate=invalidate_compose_cache)
+
+
+def _pixel_sharing_runtime():
+    from pixel_provider.store import StoreError
+    try:
+        service = _pixel_sharing_service()
+        if _service_locks['pixel-inference'].locked():
+            return {'status':'starting'}, service.port
+        status = service.status()
+        if status['status'] != 'ready' and _read_progress_status('pixel-inference') == 'error':
+            status = {'status':'error'}
+        return status, service.port
+    except (StoreError, OSError, ValueError):
+        return {'status':'unavailable'}, 4005
+
+
+def _start_pixel_sharing_change(action, body, route):
+    from pixel_provider.sharing import SharingStore
+    from pixel_provider.sharing_host_api import change_sharing, get_sharing
+    from pixel_provider.sharing_service import safe_failure_code
+    from pixel_provider.store import StoreError
+    if (not isinstance(body, dict) or set(body) != {'expectedRevision'}
+            or type(body['expectedRevision']) is not int or not 0 <= body['expectedRevision'] < 2**53 - 1):
+        raise StoreError('invalid-request')
+    lock = _service_locks['pixel-inference']
+    if not lock.acquire(blocking=False):
+        raise StoreError('operation-in-progress')
+    revision = None
+    try:
+        service = _pixel_sharing_service()
+        if action == 'start':
+            doc = get_sharing(DATA_DIR, route)['configuration']
+            if route is None or not any(not item['revoked'] and item['createdAt'] <= time.time() < item['expiresAt']
+                    and all(item[key] == route[key] for key in ('catalogId','runtimeModelId')) for item in doc['devices']):
+                raise StoreError('no-active-device')
+        result = change_sharing(DATA_DIR, 'enable',
+            {'expectedRevision':body['expectedRevision'],'enabled':action == 'start'}, route)
+        revision = result['configuration']['revision']
+        _write_progress('pixel-inference', 'installing', 'Starting inference sharing' if action == 'start' else 'Stopping inference sharing')
+        def work():
+            try:
+                service.start() if action == 'start' else service.stop()
+                _write_progress('pixel-inference', 'complete', 'Inference sharing ready' if action == 'start' else 'Inference sharing stopped')
+            except Exception as error:
+                # Grant revocations may advance revision during the build;
+                # preserve them while closing this failed activation.
+                if action == 'start':
+                    try:
+                        SharingStore(DATA_DIR / 'pixel-inference').disable_after_failed_start()
+                    except (StoreError, OSError):
+                        pass
+                code = safe_failure_code(error)
+                logger.warning('Inference sharing %s failed: %s', action, code)
+                _write_progress('pixel-inference', 'error', f'Inference sharing operation failed ({code})',
+                                error=f'Sharing operation failed ({code}); reload state before retrying.')
+            finally:
+                lock.release()
+        threading.Thread(target=work, daemon=True, name='ods-pixel-sharing-lifecycle').start()
+        result['runtime'] = {'status':'starting'}
+        result['transport']['port'] = service.port
+        return result
+    except Exception:
+        if action == 'start' and revision is not None:
+            try:
+                SharingStore(DATA_DIR / 'pixel-inference').disable_after_failed_start()
+            except (StoreError, OSError):
+                pass
+        lock.release()
+        raise
+
+
+def _project_switchboard_agent_viability(payload: dict) -> None:
+    """Project the verified active route's identity and Pixel viability.
+
+    Remote activation and local switchboard records are host-owned and
+    structurally validated. Missing, stale, or malformed state remains unknown
+    rather than inventing either readiness or failure for legacy installations.
+    """
+    remote_runtime = _active_remote_provider_pixel_runtime()
+    if remote_runtime is not None:
+        payload["activeAgentViable"] = True
+        payload["activeRuntime"] = {
+            "source": "remote-provider",
+            **remote_runtime,
+        }
+        return
+    if _switchboard_state is None:
+        return
+    state_path = _switchboard_state_path()
+    if _switchboard_state_needs_current_env_verification(state_path):
+        return
+    doc, errors = _switchboard_state.read_state(state_path)
+    if errors or not isinstance(doc, dict):
+        return
+    active = doc.get("active")
+    if not isinstance(active, dict):
+        return
+    # Local model identity is independent of tool qualification. The route
+    # record has no output-token/reasoning settings; do not invent those or
+    # require Pixel onboarding to show which model is actually serving.
+    env = load_env(INSTALL_DIR / ".env")
+    proof = active.get("proof")
+    local_model = active.get("runtimeModelId")
+    local_context = active.get("contextLength")
+    if (
+        env.get("ODS_MODE", "local") == "local"
+        and _switchboard_state.migrate_env_identity(env)
+        and active.get("reconstructed") is not True
+        and active.get("verifiedAt")
+        and isinstance(proof, dict)
+        and proof.get("completion") is True
+        and isinstance(local_model, str)
+        and _valid_pixel_model_name(local_model)
+        and type(local_context) is int
+        and 1 <= local_context <= 10_000_000
+    ):
+        payload["activeRuntime"] = {
+            "source": "local-switchboard",
+            "model": local_model,
+            "contextLength": local_context,
+        }
+    capabilities = active.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return
+    agent_viable = capabilities.get("agentViable")
+    if not isinstance(agent_viable, bool):
+        return
+
+    # A route proof is a snapshot.  A newer Pixel-specific qualification may
+    # revoke generic agent viability without changing the model bytes, so an
+    # exact current catalog verdict may only narrow the stored capability.
+    projected = agent_viable
+    catalog_id = active.get("catalogId")
+    context_length = active.get("contextLength")
+    if isinstance(catalog_id, str) and isinstance(context_length, int):
+        try:
+            catalog_model = next(
+                (
+                    item
+                    for item in _load_model_library_records()
+                    if item.get("id") == catalog_id
+                ),
+                None,
+            )
+        except RuntimeError:
+            catalog_model = None
+        if isinstance(catalog_model, dict):
+            projected = projected and _model_agent_viable(
+                catalog_model,
+                context_length,
+            )
+    payload["activeAgentViable"] = projected
+
+
+def _switchboard_state_needs_initial_verification(path: Path) -> bool:
+    if _switchboard_state is None:
+        return False
+    doc, errors = _switchboard_state.read_state(path)
+    if errors or not isinstance(doc, dict):
+        return False
+    active = doc.get("active")
+    if not isinstance(active, dict):
+        return False
+    proof = active.get("proof")
+    return (
+        active.get("reconstructed") is True
+        or not isinstance(active.get("verifiedAt"), str)
+        or not active.get("verifiedAt")
+        or not isinstance(proof, dict)
+        or proof.get("completion") is not True
+    )
+
+
+def _env_value_is_true(value: object) -> bool:
+    """Return whether an environment value explicitly enables a flag."""
+    return str(value or "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _env_value_is_false(value: object) -> bool:
+    """Return whether an environment value explicitly disables a flag."""
+    return str(value or "").strip().casefold() in {"0", "false", "no", "off"}
+
+
+def _external_lemonade_runtime(env: dict) -> bool:
+    """Return whether ODS wraps a separately managed Lemonade service."""
+    runtime_mode = str(env.get("AMD_INFERENCE_RUNTIME_MODE") or "").strip().casefold()
+    managed = str(env.get("AMD_INFERENCE_MANAGED") or "").strip().casefold()
+    return (
+        _env_value_is_true(env.get("LEMONADE_EXTERNAL"))
+        or runtime_mode == "external-lemonade"
+        or (
+            _env_value_is_false(managed)
+            and any(
+                str(env.get(key) or "").strip().casefold() == "lemonade"
+                for key in ("ODS_MODE", "LLM_BACKEND", "AMD_INFERENCE_RUNTIME")
+            )
+        )
+    )
+
+
+def _uses_lemonade_runtime(env: dict) -> bool:
+    """Recognize Lemonade by its runtime contract, not host GPU discovery."""
+    if _is_windows_host_llama_server(env):
+        return False
+    if _external_lemonade_runtime(env):
+        return True
+    return (
+        str(env.get("GPU_BACKEND") or "").strip().casefold() == "amd"
+        or str(env.get("LLM_BACKEND") or "").strip().casefold() == "lemonade"
+        or str(env.get("AMD_INFERENCE_RUNTIME") or "").strip().casefold()
+        == "lemonade"
+    )
+
+
+def _current_runtime_model_inputs(
+    env: dict,
+    identity: dict,
+) -> tuple[str, str]:
+    """Return route identity inputs without stale inactive-backend aliases."""
+    lemonade_model = str(env.get("LEMONADE_MODEL") or "").strip()
+    if _external_lemonade_runtime(env) and lemonade_model:
+        return lemonade_model, lemonade_model
+    return (
+        str(env.get("GGUF_FILE") or identity["runtimeModelId"]),
+        str(env.get("LLM_MODEL") or identity["catalogId"]),
+    )
+
+
+def _switchboard_state_needs_current_env_verification(
+    path: Path,
+    env: dict | None = None,
+) -> bool:
+    """Return True when the verified route is absent or stale versus .env."""
+    if _switchboard_state is None:
+        return False
+    if env is None:
+        env = load_env(INSTALL_DIR / ".env")
+    identity = _switchboard_state.migrate_env_identity(env)
+    if not identity:
+        return False
+    doc, errors = _switchboard_state.read_state(path)
+    if errors or not isinstance(doc, dict):
+        return False
+    active = doc.get("active")
+    if not isinstance(active, dict):
+        return True
+    proof = active.get("proof")
+    if (
+        active.get("reconstructed") is True
+        or not isinstance(active.get("verifiedAt"), str)
+        or not active.get("verifiedAt")
+        or not isinstance(proof, dict)
+        or proof.get("completion") is not True
+    ):
+        return True
+
+    gguf_file, llm_model_name = _current_runtime_model_inputs(env, identity)
+    model_id, _model = _catalog_model_for_current_env(env)
+    if not _runtime_model_identity_matches(
+        active.get("runtimeModelId"),
+        model_id=model_id or identity["catalogId"],
+        gguf_file=gguf_file,
+        llm_model_name=llm_model_name,
+    ):
+        return True
+    if active.get("contextLength") != identity.get("contextLength"):
+        return True
+
+    backend_kind, endpoint_id, _native_route = _initial_switchboard_backend(env)
+    backend = active.get("backend")
+    return not (
+        isinstance(backend, dict)
+        and backend.get("kind") == backend_kind
+        and backend.get("endpointId") == endpoint_id
+    )
+
+
+def _catalog_model_for_current_env(env: dict) -> tuple[str, dict]:
+    gguf_file = str(env.get("GGUF_FILE") or "").strip()
+    llm_model_name = str(env.get("LLM_MODEL") or "").strip()
+    lemonade_model = str(env.get("LEMONADE_MODEL") or "").strip()
+    external_lemonade_model = (
+        lemonade_model if _external_lemonade_runtime(env) else ""
+    )
+    try:
+        library = _load_model_library_records()
+    except RuntimeError:
+        library = []
+    for entry in library:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = str(entry.get("id") or "")
+        entry_gguf = str(entry.get("gguf_file") or "")
+        entry_llm = str(entry.get("llm_model_name") or entry_id)
+        if external_lemonade_model:
+            matches = (
+                entry_id == external_lemonade_model
+                or entry_llm == external_lemonade_model
+                or entry_gguf == external_lemonade_model
+            )
+        else:
+            matches = (
+                (llm_model_name and entry_id == llm_model_name)
+                or (llm_model_name and entry_llm == llm_model_name)
+                or (gguf_file and entry_gguf == gguf_file)
+            )
+        if matches:
+            return (
+                entry_id or external_lemonade_model or llm_model_name or gguf_file,
+                entry,
+            )
+    return external_lemonade_model or llm_model_name or gguf_file, {}
+
+
+def _initial_switchboard_backend(env: dict) -> tuple[str, str, str | None]:
+    if _uses_lemonade_runtime(env):
+        lemonade_model_id = str(env.get("LEMONADE_MODEL") or "").strip()
+        if not lemonade_model_id:
+            lemonade_model_id = _resolve_lemonade_model_id(
+                env,
+                str(env.get("GGUF_FILE") or ""),
+            )
+        return "lemonade", "lemonade-default", lemonade_model_id or None
+    return "llama-server", "llama-server-default", None
+
+
+def _publish_verified_initial_switchboard_route(
+    *,
+    reason: str,
+    attempts: int = 180,
+    initial_delay: float = 0,
+    interval: float = 10,
+) -> bool:
+    """Promote current .env route only after runtime proof succeeds."""
+    if _switchboard_state is None:
+        return False
+    if not _prepare_initial_switchboard_verification():
+        logger.info(
+            "switchboard initial route proof deferred (%s; model lifecycle active)",
+            reason,
+        )
+        return False
+    state_path = _switchboard_state_path()
+    env = load_env(INSTALL_DIR / ".env")
+    if not _switchboard_state_needs_current_env_verification(state_path, env):
+        return False
+
+    identity = _switchboard_state.migrate_env_identity(env)
+    if not identity:
+        return False
+
+    gguf_file, llm_model_name = _current_runtime_model_inputs(env, identity)
+    if not gguf_file:
+        return False
+
+    model_id, model = _catalog_model_for_current_env(env)
+    backend_kind, endpoint_id, native_route = _initial_switchboard_backend(env)
+    proof = _wait_for_model_readiness(
+        env,
+        model_id=model_id or llm_model_name or gguf_file,
+        gguf_file=gguf_file,
+        llm_model_name=llm_model_name,
+        lemonade_model_id=native_route or "",
+        attempts=attempts,
+        initial_delay=initial_delay,
+        interval=interval,
+        return_proof=True,
+        cancel_event=_switchboard_initial_verify_cancel,
+    )
+    if not isinstance(proof, dict) or not proof.get("identity"):
+        logger.info("switchboard initial route proof deferred (%s)", reason)
+        return False
+
+    fresh_env = load_env(INSTALL_DIR / ".env")
+    route_env_keys = (
+        "GPU_BACKEND",
+        "GGUF_FILE",
+        "LLM_MODEL",
+        "LEMONADE_MODEL",
+        "LEMONADE_BASE_URL",
+        "LEMONADE_API_BASE_PATH",
+        "LEMONADE_EXTERNAL",
+        "LLM_BACKEND",
+        "AMD_INFERENCE_RUNTIME",
+        "AMD_INFERENCE_RUNTIME_MODE",
+        "AMD_INFERENCE_MANAGED",
+    )
+    if any(
+        str(fresh_env.get(key) or "") != str(env.get(key) or "")
+        for key in route_env_keys
+    ):
+        logger.info("switchboard initial route proof discarded after env changed")
+        return False
+    if not _switchboard_state_needs_current_env_verification(state_path, fresh_env):
+        return False
+
+    runtime_identity = str(proof["identity"])
+    if not _runtime_model_identity_matches(
+        runtime_identity,
+        model_id=model_id,
+        gguf_file=gguf_file,
+        llm_model_name=llm_model_name,
+    ):
+        logger.warning(
+            "switchboard initial route proof identity %s did not match %s",
+            runtime_identity,
+            gguf_file,
+        )
+        return False
+
+    context_length = int(proof.get("contextLength") or identity.get("contextLength") or 0)
+    if backend_kind == "lemonade":
+        native_route = runtime_identity
+    capabilities = {
+        "chat": True,
+        "tools": bool(model.get("tools")),
+        "vision": bool(model.get("vision")),
+        "agentViable": _model_agent_viable(model, context_length),
+    }
+    _switchboard_state.record_verified_route(
+        state_path,
+        catalog_id=model_id or llm_model_name or gguf_file,
+        runtime_model_id=runtime_identity,
+        backend_kind=backend_kind,
+        endpoint_id=endpoint_id,
+        native_route=native_route,
+        context_length=context_length,
+        capabilities=capabilities,
+        proof_identity=runtime_identity,
+    )
+    logger.info(
+        "switchboard initial route verified (%s): %s",
+        reason,
+        runtime_identity,
+    )
+    return True
+
+
+def _schedule_initial_switchboard_verification(reason: str) -> None:
+    global _switchboard_initial_verify_thread
+    if _switchboard_state is None:
+        return
+    state_path = _switchboard_state_path()
+    if not _switchboard_state_needs_current_env_verification(state_path):
+        return
+    with _switchboard_initial_verify_lock:
+        thread = _switchboard_initial_verify_thread
+        if thread is not None and thread.is_alive():
+            return
+
+        def _run() -> None:
+            try:
+                _publish_verified_initial_switchboard_route(reason=reason)
+            except Exception as exc:
+                logger.warning("switchboard initial route verification failed: %s", exc)
+
+        _switchboard_initial_verify_thread = threading.Thread(
+            target=_run,
+            name="ods-switchboard-initial-verify",
+            daemon=True,
+        )
+        _switchboard_initial_verify_thread.start()
+
+
+def _bootstrap_status_allows_route_proof() -> bool:
+    status_path = INSTALL_DIR / "data" / "bootstrap-status.json"
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return str(data.get("status") or "").strip().casefold() in {
+        "swapping",
+        "complete",
+    }
+
+
+def _model_status_allows_route_proof(data: dict) -> bool:
+    status = str(data.get("status") or "").strip().casefold()
+    if status in {"already_downloaded", "complete"}:
+        return True
+    return _bootstrap_status_allows_route_proof()
+
+
+def _verify_switchboard_route_for_status(data: dict, reason: str) -> None:
+    if _switchboard_state is None:
+        return
+    if _model_lifecycle_status():
+        _switchboard_initial_verify_cancel.set()
+        return
+    state_path = _switchboard_state_path()
+    if not _switchboard_state_needs_current_env_verification(state_path):
+        return
+    if _model_status_allows_route_proof(data):
+        # A read-only status request must never perform a potentially 30-second
+        # Lemonade warm-up inline. The single background worker de-duplicates
+        # concurrent dashboard polls and is cancelled by explicit lifecycle
+        # operations.
+        _schedule_initial_switchboard_verification(reason)
+
+
+def _atomic_write_bytes(
+    path: Path,
+    content: bytes,
+    mode: int | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """Durably replace a regular file without following a leaf symlink."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = None
+    existing_uid = None
+    existing_gid = None
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise RuntimeError(f"Could not inspect {path} before writing: {exc}") from exc
+    else:
+        if stat_mod.S_ISLNK(metadata.st_mode):
+            raise RuntimeError(f"Refusing to replace symlinked configuration file: {path}")
+        if not stat_mod.S_ISREG(metadata.st_mode):
+            raise RuntimeError(f"Refusing to replace non-regular configuration file: {path}")
+        existing_mode = stat_mod.S_IMODE(metadata.st_mode)
+        existing_uid = metadata.st_uid
+        existing_gid = metadata.st_gid
+
+    write_mode = mode if mode is not None else (
+        existing_mode if existing_mode is not None else 0o600
+    )
+    descriptor, raw_tmp_path = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(raw_tmp_path)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, write_mode)
+        if os.name != "nt":
+            target_uid = uid if uid is not None else existing_uid
+            target_gid = gid if gid is not None else existing_gid
+            if target_uid is not None and target_gid is not None:
+                temp_metadata = tmp_path.stat()
+                if (temp_metadata.st_uid, temp_metadata.st_gid) != (
+                    target_uid,
+                    target_gid,
+                ):
+                    os.chown(tmp_path, target_uid, target_gid)
+        last_error: PermissionError | None = None
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, path)
+                last_error = None
+                break
+            except PermissionError as exc:
+                last_error = exc
+                if attempt == 9:
+                    break
+                # Windows can briefly hold configuration files open while
+                # dashboard-api polls host-agent during model activation.
+                time.sleep(0.05 * (attempt + 1))
+        if last_error is not None:
+            raise last_error
+        if os.name != "nt":
+            directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            try:
+                directory_fd = os.open(path.parent, directory_flags)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError as exc:
+                logger.warning("Could not fsync configuration directory %s: %s", path.parent, exc)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    mode: int | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """Atomically replace a UTF-8 text file."""
+    _atomic_write_bytes(path, text.encode("utf-8"), mode, uid, gid)
+
+
+def _write_bound_env_bytes(path: Path, content: bytes) -> None:
+    """Update an existing bind-mounted .env without replacing its inode."""
+    if not path.exists():
+        _atomic_write_bytes(path, content)
+        return
+    metadata = path.lstat()
+    if stat_mod.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate symlinked environment file: {path}")
+    if not stat_mod.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate non-regular environment file: {path}")
+    try:
+        with path.open("r+b", buffering=0) as handle:
+            handle.seek(0)
+            handle.write(content)
+            handle.truncate()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Could not update bind-mounted environment file {path}: {exc}"
+        ) from exc
+
+
+def _write_bound_env_text(path: Path, text: str) -> None:
+    _write_bound_env_bytes(path, text.encode("utf-8"))
+
+
+def _restore_bound_env_file(path: Path, snapshot: dict) -> None:
+    """Restore .env content while preserving an existing Docker bind inode."""
+    if not snapshot.get("exists"):
+        if path.is_symlink():
+            raise RuntimeError(
+                f"Refusing to remove unexpected symlink during rollback: {path}"
+            )
+        path.unlink(missing_ok=True)
+        return
+    content = snapshot.get("bytes")
+    if not isinstance(content, bytes):
+        content = str(snapshot.get("text") or "").encode("utf-8")
+    _write_bound_env_bytes(path, content)
+    if snapshot.get("mode") is not None:
+        os.chmod(path, int(snapshot["mode"]))
+    if (
+        hasattr(os, "chown")
+        and snapshot.get("uid") is not None
+        and snapshot.get("gid") is not None
+    ):
+        try:
+            os.chown(path, int(snapshot["uid"]), int(snapshot["gid"]))
+        except PermissionError:
+            metadata = path.stat()
+            if (
+                metadata.st_uid != int(snapshot["uid"])
+                or metadata.st_gid != int(snapshot["gid"])
+            ):
+                raise
+
+
+def _copy_unique_env_backup(env_path: Path, backup_dir: Path) -> Path:
+    """Copy ``.env`` to a collision-resistant, owner-readable backup file."""
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    fd, raw_backup_path = tempfile.mkstemp(
+        prefix=f".env.backup.{timestamp}.",
+        dir=str(backup_dir),
+    )
+    backup_path = Path(raw_backup_path)
+    try:
+        os.close(fd)
+    except OSError:
+        backup_path.unlink(missing_ok=True)
+        raise
+    try:
+        shutil.copy2(env_path, backup_path)
+        os.chmod(backup_path, 0o600)
+    except OSError:
+        backup_path.unlink(missing_ok=True)
+        raise
+    return backup_path
+
+
+def _read_setup_json(path: Path) -> tuple[bool, dict | None]:
+    """Read one fixed setup-state file without following a symlink."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        raise RuntimeError(f"Could not inspect setup state {path}: {exc}") from exc
+
+    if stat_mod.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"Refusing symlinked setup state file: {path}")
+    if not stat_mod.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"Refusing non-regular setup state file: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Could not read setup state {path}: {exc}") from exc
+    except json.JSONDecodeError:
+        logger.warning("Ignoring malformed setup state file: %s", path)
+        return True, None
+    if not isinstance(payload, dict):
+        logger.warning("Ignoring non-object setup state file: %s", path)
+        return True, None
+    return True, payload
+
+
+def _setup_state_payload() -> dict:
+    """Return the persisted setup state from the host-owned data directory."""
+    state_dir = DATA_DIR / "config"
+    with _setup_state_lock:
+        complete_exists, _ = _read_setup_json(state_dir / "setup-complete.json")
+        _, progress = _read_setup_json(state_dir / "setup-progress.json")
+        _, persona_data = _read_setup_json(state_dir / "persona.json")
+
+    step = progress.get("step", 0) if progress else 0
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        step = 0
+    persona = persona_data.get("persona") if persona_data else None
+    if not isinstance(persona, str):
+        persona = None
+    return {
+        "first_run": not complete_exists,
+        "step": step,
+        "persona": persona,
+        "persona_data": persona_data,
+    }
+
+
+def _validate_setup_persona_payload(payload: dict) -> dict[str, str]:
+    limits = {
+        "persona": 64,
+        "name": 128,
+        "system_prompt": 100_000,
+        "icon": 32,
+        "selected_at": 64,
+    }
+    normalized: dict[str, str] = {}
+    for key, limit in limits.items():
+        value = payload.get(key)
+        if not isinstance(value, str) or not value or len(value) > limit:
+            raise ValueError(f"{key} must be a non-empty string of at most {limit} characters")
+        if "\0" in value:
+            raise ValueError(f"{key} contains a NUL character")
+        normalized[key] = value
+    return normalized
+
+
+def _restore_setup_snapshots(snapshots: list[tuple[Path, dict]]) -> None:
+    rollback_errors = []
+    for path, snapshot in snapshots:
+        try:
+            _restore_text_file(path, snapshot)
+        except (OSError, RuntimeError) as exc:
+            rollback_errors.append(f"{path.name}: {exc}")
+    if rollback_errors:
+        raise RuntimeError("Setup state rollback failed: " + "; ".join(rollback_errors))
+
+
+def _write_setup_persona(payload: dict) -> None:
+    """Atomically publish persona and progress through one serialized owner."""
+    persona = _validate_setup_persona_payload(payload)
+    state_dir = DATA_DIR / "config"
+    persona_path = state_dir / "persona.json"
+    progress_path = state_dir / "setup-progress.json"
+    with _setup_state_lock:
+        snapshots = [
+            (persona_path, _snapshot_text_file(persona_path)),
+            (progress_path, _snapshot_text_file(progress_path)),
+        ]
+        try:
+            _atomic_write_text(
+                persona_path,
+                json.dumps(persona, indent=2) + "\n",
+                mode=0o600,
+            )
+            _atomic_write_text(
+                progress_path,
+                json.dumps({"step": 2, "persona_selected": True}, indent=2) + "\n",
+                mode=0o600,
+            )
+        except (OSError, RuntimeError) as exc:
+            try:
+                _restore_setup_snapshots(snapshots)
+            except RuntimeError as rollback_exc:
+                raise RuntimeError(f"Could not persist setup persona; {rollback_exc}") from exc
+            raise
+
+
+def _unlink_setup_file(path: Path) -> None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat_mod.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"Refusing to remove symlinked setup state file: {path}")
+    if not stat_mod.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"Refusing to remove non-regular setup state file: {path}")
+    path.unlink()
+
+
+def _complete_setup() -> None:
+    """Publish the completion marker and remove progress transactionally."""
+    state_dir = DATA_DIR / "config"
+    complete_path = state_dir / "setup-complete.json"
+    progress_path = state_dir / "setup-progress.json"
+    with _setup_state_lock:
+        snapshots = [
+            (complete_path, _snapshot_text_file(complete_path)),
+            (progress_path, _snapshot_text_file(progress_path)),
+        ]
+        marker = {
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "version": "1.0.0",
+        }
+        try:
+            _atomic_write_text(
+                complete_path,
+                json.dumps(marker, indent=2) + "\n",
+                mode=0o600,
+            )
+            _unlink_setup_file(progress_path)
+        except (OSError, RuntimeError) as exc:
+            try:
+                _restore_setup_snapshots(snapshots)
+            except RuntimeError as rollback_exc:
+                raise RuntimeError(f"Could not complete setup; {rollback_exc}") from exc
+            raise
+
+
+def _snapshot_text_file(path: Path) -> dict:
+    """Capture bytes/mode/existence for exact transactional restoration."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return {
+            "exists": False,
+            "text": None,
+            "mode": None,
+            "uid": None,
+            "gid": None,
+        }
+    except OSError as exc:
+        raise RuntimeError(f"Could not snapshot {path}: {exc}") from exc
+    if stat_mod.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate symlinked configuration file: {path}")
+    if not stat_mod.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate non-regular configuration file: {path}")
+    try:
+        content = path.read_bytes()
+        text = content.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Could not snapshot {path}: {exc}") from exc
+    return {
+        "exists": True,
+        "text": text,
+        "bytes": content,
+        "mode": stat_mod.S_IMODE(metadata.st_mode),
+        "uid": metadata.st_uid,
+        "gid": metadata.st_gid,
+    }
+
+
+def _restore_text_file(path: Path, snapshot: dict) -> None:
+    """Restore a text-file snapshot, including prior absence and mode."""
+    if snapshot.get("exists"):
+        content = snapshot.get("bytes")
+        if not isinstance(content, bytes):
+            content = str(snapshot.get("text") or "").encode("utf-8")
+        _atomic_write_bytes(
+            path,
+            content,
+            int(snapshot["mode"] if snapshot.get("mode") is not None else 0o600),
+            snapshot.get("uid"),
+            snapshot.get("gid"),
+        )
+    else:
+        if path.is_symlink():
+            raise RuntimeError(f"Refusing to remove unexpected symlink during rollback: {path}")
+        path.unlink(missing_ok=True)
+
+
+def _ods_managed_pixel_identity() -> tuple[str, Path] | None:
+    """Return the exact ODS-managed Pixel owner/home for this install.
+
+    A marker owned by another ODS tree is intentionally out of scope: model
+    activation in this tree must never adopt or rewrite an ambient Pixel.
+    An unsafe marker that claims this install is a hard error rather than a
+    silent skip, because continuing would leave the default agent stale.
+    """
+    if platform.system() != "Linux" or os.name == "nt" or not hasattr(os, "geteuid"):
+        return None
+    try:
+        import pwd
+
+        owner_record = pwd.getpwuid(os.geteuid())
+    except (ImportError, KeyError, OSError) as exc:
+        raise RuntimeError(f"Could not resolve the Pixel install owner: {exc}") from exc
+    owner = owner_record.pw_name
+    home = Path(owner_record.pw_dir)
+    marker = home / ".config" / "ods" / "pixel-managed.json"
+    try:
+        metadata = marker.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"Could not inspect the ODS-managed Pixel marker: {exc}") from exc
+    if (
+        stat_mod.S_ISLNK(metadata.st_mode)
+        or not stat_mod.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_uid != os.geteuid()
+        or stat_mod.S_IMODE(metadata.st_mode) & 0o077
+        or metadata.st_size > 65536
+    ):
+        raise RuntimeError("The ODS-managed Pixel marker is unsafe")
+    try:
+        value = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not read the ODS-managed Pixel marker: {exc}") from exc
+    if not isinstance(value, dict) or value.get("manager") != "ods":
+        raise RuntimeError("The Pixel marker is outside the ODS management contract")
+    raw_install = value.get("install_dir")
+    if not isinstance(raw_install, str) or not raw_install or not Path(raw_install).is_absolute():
+        raise RuntimeError("The Pixel marker has no safe ODS install boundary")
+    try:
+        marker_install = str(Path(raw_install).resolve())
+        current_install = str(INSTALL_DIR.resolve())
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Could not resolve the Pixel management boundary: {exc}") from exc
+    if marker_install != current_install:
+        return None
+    if value.get("schema_version") != 2 or value.get("state") != "ready":
+        raise RuntimeError("The ODS-managed Pixel runtime is not in a ready state")
+    if not owner or owner == "root" or not home.is_absolute() or home == Path("/"):
+        raise RuntimeError("The ODS-managed Pixel owner identity is unsafe")
+    return owner, home
+
+
+def _pixel_model_reasoning_capable(model: str, env: dict[str, str]) -> bool:
+    """Project ODS's runtime reasoning contract into Pixel model metadata."""
+    configured = str(env.get("LLAMA_REASONING") or "").strip().lower()
+    return configured not in {"", "off", "none", "false", "0"}
+
+
+def _pixel_max_tokens_for_context(context_length: int) -> int:
+    """Keep enough prompt room for Pixel's managed agent/tool contract."""
+    if context_length < _MIN_MANAGED_PIXEL_CONTEXT:
+        # Preserve the legacy rollback shape for older managed installations.
+        return min(4096, max(1, context_length // 2))
+    # Real Qwen qualification showed two distinct truncation failures: a 1K
+    # ceiling at 8K context, and a fixed 4K ceiling at 64K context while the
+    # model was authoring one original SVG tool call. Keep enough output room
+    # for model-authored artifacts while reserving three quarters of compact
+    # contexts for Pixel's prompt, history, and tool results. The 8K ceiling
+    # matches ODS's other platform agent configurations.
+    return min(8192, max(1, context_length // 4))
+
+
+def _reconcile_ods_managed_pixel_model(
+    model: str,
+    context_length: int,
+    *,
+    max_tokens: int = 4096,
+    reasoning: bool = False,
+) -> str:
+    """Transactionally bind the managed Pixel gateway to an activated model."""
+    identity = _ods_managed_pixel_identity()
+    if identity is None:
+        return "not_installed"
+    if not _valid_pixel_model_name(model):
+        raise RuntimeError("The promoted Pixel model identity is invalid")
+    if not isinstance(context_length, int) or isinstance(context_length, bool) \
+            or not 4096 <= context_length <= 10_000_000:
+        raise RuntimeError("Pixel requires a model context between 4096 and 10000000 tokens")
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) \
+            or not 1 <= max_tokens <= context_length:
+        raise RuntimeError("The promoted Pixel output-token limit is invalid")
+
+    owner, home = identity
+    env_values = load_env(INSTALL_DIR / ".env")
+    source_url = str(
+        env_values.get("PIXEL_SOURCE_URL")
+        or "https://github.com/Osmantic/Pixel.git"
+    )
+    if any(character in source_url for character in "\r\n\x00"):
+        raise RuntimeError("The configured Pixel source URL is invalid")
+    if source_url != "https://github.com/Osmantic/Pixel.git":
+        source_path = Path(source_url)
+        if not source_path.is_absolute() or source_path == Path("/"):
+            raise RuntimeError("The configured Pixel source must be the canonical URL or an absolute local checkout")
+
+    script = r'''
+set -uo pipefail
+INSTALL_DIR="$1"
+owner="$2"
+home="$3"
+target_model="$4"
+target_context="$5"
+target_max_tokens="$6"
+target_reasoning="$7"
+INTERACTIVE=false
+DRY_RUN=false
+log() { printf '%s\n' "$*" >&2; }
+ai() { log "$*"; }
+ai_ok() { log "$*"; }
+ai_warn() { log "$*"; }
+ai_bad() { log "$*"; }
+error() { log "$*"; return 1; }
+if [[ ${EUID:-$(id -u)} -eq 0 ]] \
+    || { command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; }; then
+    ODS_SUDO_AVAILABLE=true
+else
+    ODS_SUDO_AVAILABLE=false
+fi
+export INSTALL_DIR INTERACTIVE DRY_RUN ODS_SUDO_AVAILABLE
+. "$INSTALL_DIR/installers/lib/sudo.sh"
+. "$INSTALL_DIR/installers/lib/pixel-host-install.sh"
+ods_pixel_reconcile_promoted_model "$owner" "$home" "$target_model" ready \
+    "$target_context" "$target_max_tokens" "$target_reasoning"
+'''
+    child_env = {
+        "HOME": str(home),
+        "USER": owner,
+        "LOGNAME": owner,
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PIXEL_SOURCE_URL": source_url,
+    }
+    if os.environ.get("TMPDIR"):
+        child_env["TMPDIR"] = str(os.environ["TMPDIR"])
+    try:
+        result = subprocess.run(
+            [
+                "bash", "-c", script, "ods-pixel-model-reconcile",
+                str(INSTALL_DIR), owner, str(home), model,
+                str(context_length), str(max_tokens),
+                "true" if reasoning else "false",
+            ],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"ODS-managed Pixel model reconciliation could not run: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "unknown failure")[-500:].strip()
+        logger.error("ODS-managed Pixel model reconciliation failed: %s", detail)
+        raise RuntimeError("ODS-managed Pixel model reconciliation failed")
+    return "reconciled"
+
+
+class _RemoteProviderApplyError(RuntimeError):
+    """Lifecycle apply failure with support-bundle-safe rollback metadata."""
+
+    def __init__(self, message: str, rollback: dict) -> None:
+        super().__init__(message)
+        self.rollback = rollback
+
+
+def _remote_provider_root() -> Path:
+    return DATA_DIR / "remote-provider"
+
+
+def _remote_provider_route_state_path() -> Path:
+    return _remote_provider_root() / "routing-state.json"
+
+
+_REMOTE_PROVIDER_PROFILE_SCHEMA = "ods.remote-provider-profile.v1"
+
+
+def _remote_provider_profile_path() -> Path:
+    return _remote_provider_root() / "provider-profile.json"
+
+
+def _remote_provider_activation_state_path() -> Path:
+    return _remote_provider_root() / "activation-state.json"
+
+
+def _remote_provider_activation_public_path() -> Path:
+    return _remote_provider_root() / "activation-public.json"
+
+
+def _remote_provider_secret_path(ref: str) -> Path:
+    filename = _REMOTE_PROVIDER_SECRET_REF_TO_FILENAME.get(ref)
+    if not filename:
+        raise RuntimeError(f"Unsupported remote-provider secret reference: {ref}")
+    return _remote_provider_root() / "secrets" / filename
+
+
+def _remote_provider_secret_owner() -> tuple[int | None, int | None]:
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return None, None
+    try:
+        if os.geteuid() == 0:
+            # Keep root as owner and grant the hardened provider group read
+            # access. OpenSSH rejects a private key when the current process
+            # owns it and group bits are present; root:provider with 0640 lets
+            # the non-root tunnel read the key without tripping that check.
+            return 0, _REMOTE_PROVIDER_EGRESS_GID
+    except OSError:
+        pass
+    return None, None
+
+
+def _remote_provider_secret_file_status(path: Path) -> dict:
+    try:
+        if path.is_symlink():
+            return {"configured": False, "bytes": None}
+        metadata = path.stat()
+    except FileNotFoundError:
+        return {"configured": False, "bytes": 0}
+    except OSError:
+        return {"configured": False, "bytes": None}
+    return {"configured": metadata.st_size > 0, "bytes": metadata.st_size}
+
+
+def _remote_provider_ssh_secret_status() -> dict:
+    return {
+        "sshIdentity": _remote_provider_secret_file_status(
+            _remote_provider_secret_path("REMOTE_LLM_SSH_PRIVATE_KEY")
+        ),
+        "sshKnownHosts": _remote_provider_secret_file_status(
+            _remote_provider_secret_path("REMOTE_LLM_SSH_KNOWN_HOSTS")
+        ),
+    }
+
+
+def _remote_provider_projection(route: dict) -> dict:
+    egress = route.get("egress") if isinstance(route.get("egress"), dict) else {}
+    return {
+        "publicModel": str(egress.get("publicModel") or "ods/current"),
+        "gateway": "litellm-cloud",
+        "egressBaseUrl": str(
+            egress.get("internalBaseUrl") or "http://remote-provider-egress:8091/v1"
+        ),
+        "consumerRoute": str(egress.get("consumerRoute") or "gateway"),
+    }
+
+
+def _remote_provider_route_status(
+    *,
+    enabled: bool,
+    pending_reason: str = "pending-provider-handshake",
+    probe_receipt: dict | None = None,
+) -> dict:
+    if not enabled:
+        return {"proven": False, "reason": "disabled"}
+    if isinstance(probe_receipt, dict) and probe_receipt.get("ok") is True:
+        return {
+            "proven": True,
+            "reason": "provider-handshake-ok",
+            "lastProbe": probe_receipt,
+        }
+    return {"proven": False, "reason": pending_reason}
+
+
+def _remote_provider_route_state_from_plan(
+    plan: dict,
+    *,
+    probe_receipt: dict | None = None,
+    resume: dict | None = None,
+) -> dict:
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    enabled = route.get("enabled") is True
+    pending_reason = (
+        "pending-ssh-tunnel-proof"
+        if enabled and route.get("transport") == "ssh"
+        else "pending-provider-handshake"
+    )
+    state = {
+        "schema": _REMOTE_PROVIDER_ROUTING_STATE_SCHEMA,
+        "enabled": enabled,
+        "mode": str(route.get("mode") or "cloud"),
+        "provider": route.get("provider") if enabled else None,
+        "ssh": route.get("ssh") if enabled and route.get("transport") == "ssh" else None,
+        "peer": route.get("peer") if enabled else None,
+        "projection": _remote_provider_projection(route),
+        "status": _remote_provider_route_status(
+            enabled=enabled,
+            pending_reason=pending_reason,
+            probe_receipt=probe_receipt,
+        ),
+    }
+    # Retain the previously validated pointer through an enabled transition.
+    # Dashboard redacts this object and only advertises it while disabled, but
+    # keeping it here gives an interrupted SSH proof or failed profile rewrite
+    # an exact recovery target.
+    if isinstance(resume, dict):
+        state["resume"] = resume
+    return state
+
+
+def _remote_provider_safe_text(value, *, max_length: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return ""
+    return text[:max_length]
+
+
+def _remote_provider_safe_int(value) -> int | None:
+    return value if type(value) is int else None
+
+
+def _remote_provider_sanitize_probe_receipt(value) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("probe receipt must be an object")
+    schema = _remote_provider_safe_text(value.get("schema"), max_length=80)
+    if schema != _REMOTE_PROVIDER_PROBE_RECEIPT_SCHEMA:
+        raise ValueError("unsupported probe receipt schema")
+    if value.get("ok") is not True:
+        raise ValueError("probe receipt must be successful")
+    verified_at = _remote_provider_safe_text(value.get("verifiedAt"), max_length=64)
+    if not verified_at:
+        raise ValueError("probe receipt is missing verifiedAt")
+    resolution = value.get("resolution")
+    clean_resolution = None
+    if isinstance(resolution, dict):
+        clean_resolution = {
+            "ok": bool(resolution.get("ok")),
+            "addressCount": _remote_provider_safe_int(resolution.get("addressCount")),
+        }
+    receipt = {
+        "schema": schema,
+        "ok": True,
+        "verifiedAt": verified_at,
+        "endpoint": _remote_provider_safe_text(value.get("endpoint"), max_length=32),
+        "httpStatus": _remote_provider_safe_int(value.get("httpStatus")),
+        "modelCount": _remote_provider_safe_int(value.get("modelCount")),
+        "resolution": clean_resolution,
+    }
+    content_type = _remote_provider_safe_text(value.get("contentType"), max_length=128)
+    if content_type:
+        receipt["contentType"] = content_type
+    return receipt
+
+
+def _remote_provider_probe_receipt_from_egress(payload: dict) -> dict:
+    schema = _remote_provider_safe_text(payload.get("schema"), max_length=80)
+    if schema != _REMOTE_PROVIDER_EGRESS_PROBE_SCHEMA:
+        raise ValueError("unsupported egress probe schema")
+    if payload.get("ok") is not True:
+        raise ValueError("egress probe must be successful")
+    return _remote_provider_sanitize_probe_receipt(payload.get("probe"))
+
+
+def _read_remote_provider_route_state_document() -> dict:
+    path = _remote_provider_route_state_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise RuntimeError("remote-provider route state is missing") from exc
+    except OSError as exc:
+        raise RuntimeError(f"remote-provider route state is unreadable: {exc}") from exc
+    try:
+        state = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"remote-provider route state is not valid JSON: {exc}") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("remote-provider route state root must be an object")
+    if state.get("schema") != _REMOTE_PROVIDER_ROUTING_STATE_SCHEMA:
+        raise RuntimeError("remote-provider route state schema is unsupported")
+    if type(state.get("enabled")) is not bool:
+        raise RuntimeError("remote-provider route state is missing enabled status")
+    return state
+
+
+def _read_remote_provider_route_state_for_update() -> dict:
+    state = _read_remote_provider_route_state_document()
+    if state.get("enabled") is not True:
+        raise RuntimeError("remote-provider route is disabled")
+    if not isinstance(state.get("provider"), dict):
+        raise RuntimeError("remote-provider route state is missing provider metadata")
+    return state
+
+
+def _remote_provider_profile_route(route: dict) -> dict:
+    provider = route.get("provider") if isinstance(route.get("provider"), dict) else None
+    if route.get("enabled") is not True or provider is None:
+        raise RuntimeError("remote-provider route cannot be saved for later reactivation")
+    profile_route = {
+        "mode": str(route.get("mode") or "cloud"),
+        "provider": provider,
+        "ssh": route.get("ssh") if provider.get("transport") == "ssh" else None,
+        "peer": route.get("peer") if isinstance(route.get("peer"), dict) else None,
+    }
+    _remote_provider_plan_from_profile_route(profile_route)
+    return profile_route
+
+
+def _remote_provider_plan_from_profile_route(profile_route: dict) -> dict:
+    provider = (
+        profile_route.get("provider")
+        if isinstance(profile_route.get("provider"), dict)
+        else {}
+    )
+    validation_payload = {
+        "action": "configure",
+        **profile_route,
+        "secrets": {"apiKey": "profile-validation-only"},
+    }
+    if provider.get("transport") == "ssh":
+        validation_payload["secrets"].update({
+            "sshPrivateKey": "profile-validation-only",
+            "sshKnownHosts": "profile-validation-only",
+        })
+    if _plan_remote_provider_lifecycle_operation is None:
+        raise RuntimeError("Remote provider lifecycle helper is unavailable")
+    validated = _plan_remote_provider_lifecycle_operation(validation_payload)
+    validated_route = validated.get("route") if isinstance(validated.get("route"), dict) else {}
+    for key in ("mode", "provider", "ssh", "peer"):
+        expected = profile_route.get(key)
+        actual = validated_route.get(key)
+        if expected != actual:
+            raise RuntimeError(f"remote-provider saved profile {key} metadata is invalid")
+    return validated
+
+
+def _write_remote_provider_profile(route: dict) -> dict:
+    profile = {
+        "schema": _REMOTE_PROVIDER_PROFILE_SCHEMA,
+        "savedAt": _iso_now(),
+        "route": _remote_provider_profile_route(route),
+    }
+    raw = json.dumps(profile, indent=2, sort_keys=True) + "\n"
+    _atomic_write_text(_remote_provider_profile_path(), raw, 0o600)
+    return {
+        "available": True,
+        "profileSha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        "savedAt": profile["savedAt"],
+    }
+
+
+def _read_remote_provider_profile(resume: object) -> dict:
+    if not isinstance(resume, dict) or resume.get("available") is not True:
+        raise RuntimeError(
+            "remote-provider has no saved route; run remote-provider configure"
+        )
+    expected_digest = _remote_provider_safe_text(
+        resume.get("profileSha256"), max_length=64,
+    )
+    if not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
+        raise RuntimeError("remote-provider saved route fingerprint is invalid")
+    path = _remote_provider_profile_path()
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError as exc:
+        raise RuntimeError("remote-provider saved route is missing") from exc
+    except OSError as exc:
+        raise RuntimeError(f"remote-provider saved route is unreadable: {exc}") from exc
+    if (
+        stat_mod.S_ISLNK(metadata.st_mode)
+        or not stat_mod.S_ISREG(metadata.st_mode)
+        or metadata.st_size > 256 * 1024
+        or (os.name != "nt" and stat_mod.S_IMODE(metadata.st_mode) != 0o600)
+    ):
+        raise RuntimeError("remote-provider saved route custody is unsafe")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"remote-provider saved route is unreadable: {exc}") from exc
+    if not secrets.compare_digest(
+        hashlib.sha256(raw.encode("utf-8")).hexdigest(), expected_digest,
+    ):
+        raise RuntimeError("remote-provider saved route fingerprint does not match")
+    try:
+        profile = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError("remote-provider saved route is not valid JSON") from exc
+    if (
+        not isinstance(profile, dict)
+        or profile.get("schema") != _REMOTE_PROVIDER_PROFILE_SCHEMA
+        or not isinstance(profile.get("route"), dict)
+    ):
+        raise RuntimeError("remote-provider saved route contract is invalid")
+    profile_route = profile["route"]
+    synthetic_route = {
+        "enabled": True,
+        **profile_route,
+    }
+    _remote_provider_profile_route(synthetic_route)
+    return _remote_provider_plan_from_profile_route(profile_route)
+
+
+def _read_remote_provider_secret_value(ref: str) -> str:
+    path = _remote_provider_secret_path(ref)
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError as exc:
+        raise RuntimeError("remote-provider secret custody is incomplete") from exc
+    except OSError as exc:
+        raise RuntimeError(f"remote-provider secret is unreadable: {exc}") from exc
+    if (
+        stat_mod.S_ISLNK(metadata.st_mode)
+        or not stat_mod.S_ISREG(metadata.st_mode)
+        or metadata.st_size < 1
+        or metadata.st_size > 1024 * 1024
+        or (os.name != "nt" and stat_mod.S_IMODE(metadata.st_mode) & 0o027)
+    ):
+        raise RuntimeError("remote-provider secret custody is unsafe")
+    try:
+        value = path.read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"remote-provider secret is unreadable: {exc}") from exc
+    if not value:
+        raise RuntimeError("remote-provider secret custody is incomplete")
+    return value
+
+
+def _probe_saved_remote_provider_route(plan: dict) -> dict:
+    if _probe_remote_provider_direct is None or _remote_provider_public_probe_receipt is None:
+        raise RuntimeError("Remote provider probe helper is unavailable")
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    result = _probe_remote_provider_direct(
+        route,
+        provider_secret=_read_remote_provider_secret_value("REMOTE_LLM_API_KEY"),
+    )
+    return _remote_provider_public_probe_receipt(result, verified_at=_iso_now())
+
+
+def _record_remote_provider_egress_probe(payload: dict) -> dict:
+    probe_receipt = _remote_provider_probe_receipt_from_egress(payload)
+    state = _read_remote_provider_route_state_for_update()
+    state_path = _remote_provider_route_state_path()
+    state_snapshot = _snapshot_text_file(state_path)
+    provider = state.get("provider") if isinstance(state.get("provider"), dict) else {}
+    payload_transport = _remote_provider_safe_text(payload.get("transport"), max_length=32)
+    active_transport = str(provider.get("transport") or "direct")
+    if payload_transport != active_transport:
+        raise RuntimeError("remote-provider proof transport does not match active route")
+    state["status"] = _remote_provider_route_status(
+        enabled=True,
+        probe_receipt=probe_receipt,
+    )
+    _atomic_write_text(state_path, json.dumps(state, indent=2, sort_keys=True) + "\n", 0o644)
+    try:
+        runtime = _remote_provider_runtime_contract(state)
+        activation_state = _read_remote_provider_activation_state()
+        activation_current = (
+            isinstance(activation_state, dict)
+            and activation_state.get("phase") == "active"
+            and activation_state.get("remote") == runtime
+            and activation_state.get("routeFingerprint")
+            == _remote_provider_route_fingerprint(state)
+        )
+        activation = _verify_current_remote_provider_consumers(state, runtime) \
+            if activation_current else None
+        if activation is None:
+            activation = _activate_remote_provider_route(state)
+    except Exception:
+        _restore_text_file(state_path, state_snapshot)
+        raise
+    return {
+        "schema": _REMOTE_PROVIDER_PROOF_RECORD_SCHEMA,
+        "recorded": True,
+        "status": state["status"],
+        "activation": activation,
+    }
+
+
+def _remote_provider_ssh_supervisor_error(reason: str, *, status: str = "invalid") -> dict:
+    return {
+        "schema": _REMOTE_PROVIDER_SSH_SUPERVISOR_PLAN_SCHEMA,
+        "status": status,
+        "ready": False,
+        "readyToStart": False,
+        "reason": reason,
+        "tunnelBaseUrl": None,
+        "tunnels": [],
+        "secrets": _remote_provider_ssh_secret_status(),
+        "missingSecrets": [],
+    }
+
+
+def _remote_provider_route_for_ssh_supervisor() -> tuple[dict, str | None]:
+    path = _remote_provider_route_state_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"enabled": False}, None
+    except OSError:
+        return {}, "route_state_unreadable"
+
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return {}, "route_state_not_json"
+    if not isinstance(doc, dict):
+        return {}, "route_state_not_object"
+    if doc.get("schema") != _REMOTE_PROVIDER_ROUTING_STATE_SCHEMA:
+        return {}, "route_state_unknown_schema"
+
+    enabled = doc.get("enabled") is True
+    provider = doc.get("provider") if isinstance(doc.get("provider"), dict) else {}
+    if enabled and not provider:
+        return {}, "route_state_missing_provider"
+    ssh = doc.get("ssh") if isinstance(doc.get("ssh"), dict) else None
+    return {
+        "enabled": enabled,
+        "mode": str(doc.get("mode") or "cloud"),
+        "transport": str(provider.get("transport") or "direct") if enabled else "direct",
+        "provider": provider if enabled else None,
+        "ssh": ssh,
+    }, None
+
+
+def _remote_provider_ssh_supervisor_status() -> dict:
+    if _remote_provider_ssh_supervisor_plan is None:
+        return _remote_provider_ssh_supervisor_error(
+            "ssh_supervisor_unavailable",
+            status="unavailable",
+        )
+    route, error = _remote_provider_route_for_ssh_supervisor()
+    if error:
+        return _remote_provider_ssh_supervisor_error(error)
+    try:
+        return _remote_provider_ssh_supervisor_plan(
+            route,
+            secrets=_remote_provider_ssh_secret_status(),
+        )
+    except Exception as exc:
+        logger.warning("remote-provider SSH supervisor planning failed: %s", exc)
+        return _remote_provider_ssh_supervisor_error("ssh_supervisor_plan_failed")
+
+
+def _remote_provider_secret_values(payload: dict, plan: dict) -> dict[str, str]:
+    secrets_payload = payload.get("secrets")
+    secrets_map = secrets_payload if isinstance(secrets_payload, dict) else {}
+    refs = plan.get("secretRefs") if isinstance(plan.get("secretRefs"), dict) else {}
+    values: dict[str, str] = {}
+    for field, ref in _REMOTE_PROVIDER_SECRET_FIELD_TO_REF.items():
+        if ref not in refs or field not in secrets_map:
+            continue
+        values[ref] = str(secrets_map[field]).strip()
+    return values
+
+
+def _remote_provider_runtime_contract(route: dict) -> dict[str, object]:
+    provider = route.get("provider") if isinstance(route.get("provider"), dict) else {}
+    model = str(provider.get("model") or "")
+    context_length = provider.get("contextLength")
+    max_tokens = provider.get("maxTokens")
+    reasoning = provider.get("reasoning")
+    if not _valid_pixel_model_name(model):
+        raise RuntimeError("Remote provider model identity is invalid for managed agents")
+    if type(context_length) is not int or not 16384 <= context_length <= 10_000_000:
+        raise RuntimeError("Remote provider context must be between 16384 and 10000000 tokens")
+    if type(max_tokens) is not int or not 1 <= max_tokens <= context_length:
+        raise RuntimeError("Remote provider output limit must fit its context window")
+    if type(reasoning) is not bool:
+        raise RuntimeError("Remote provider reasoning capability must be boolean")
+    return {
+        "model": model,
+        "contextLength": context_length,
+        "maxTokens": max_tokens,
+        "reasoning": reasoning,
+    }
+
+
+def _remote_provider_route_fingerprint(route: dict) -> str:
+    provider = route.get("provider") if isinstance(route.get("provider"), dict) else {}
+    identity = {
+        key: provider.get(key)
+        for key in (
+            "transport", "baseUrl", "model", "contextLength", "maxTokens", "reasoning",
+        )
+    }
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _serializable_text_snapshot(snapshot: dict) -> dict[str, object]:
+    return {
+        "exists": bool(snapshot.get("exists")),
+        "text": str(snapshot.get("text") or "") if snapshot.get("exists") else None,
+        "mode": snapshot.get("mode"),
+        "uid": snapshot.get("uid"),
+        "gid": snapshot.get("gid"),
+    }
+
+
+def _valid_serializable_text_snapshot(value: object) -> bool:
+    if not isinstance(value, dict) or type(value.get("exists")) is not bool:
+        return False
+    exists = value["exists"]
+    text = value.get("text")
+    mode = value.get("mode")
+    uid = value.get("uid")
+    gid = value.get("gid")
+    if exists:
+        if not isinstance(text, str) or len(text.encode("utf-8")) > 2 * 1024 * 1024:
+            return False
+        if type(mode) is not int or not 0 <= mode <= 0o7777:
+            return False
+        if type(uid) is not int or uid < 0 or type(gid) is not int or gid < 0:
+            return False
+    elif any(item is not None for item in (text, mode, uid, gid)):
+        return False
+    return True
+
+
+def _valid_managed_pixel_runtime_contract(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict) or not _valid_pixel_model_name(value.get("model")):
+        return False
+    context_length = value.get("contextLength")
+    max_tokens = value.get("maxTokens")
+    reasoning = value.get("reasoning")
+    return bool(
+        type(context_length) is int
+        and 4096 <= context_length <= 10_000_000
+        and type(max_tokens) is int
+        and 1 <= max_tokens <= context_length
+        and type(reasoning) is bool
+    )
+
+
+def _valid_remote_provider_runtime_contract(value: object) -> bool:
+    return bool(
+        _valid_managed_pixel_runtime_contract(value)
+        and isinstance(value, dict)
+        and value.get("contextLength", 0) >= 16384
+    )
+
+
+def _read_remote_provider_activation_state() -> dict | None:
+    path = _remote_provider_activation_state_path()
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"Could not inspect remote-provider activation state: {exc}") from exc
+    if (
+        stat_mod.S_ISLNK(metadata.st_mode)
+        or not stat_mod.S_ISREG(metadata.st_mode)
+        or (os.name != "nt" and stat_mod.S_IMODE(metadata.st_mode) & 0o077)
+        or metadata.st_size > 2 * 1024 * 1024
+    ):
+        raise RuntimeError("Remote-provider activation state is unsafe")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not read remote-provider activation state: {exc}") from exc
+    previous = value.get("previous") if isinstance(value, dict) else None
+    remote = value.get("remote") if isinstance(value, dict) else None
+    if (
+        not isinstance(value, dict)
+        or value.get("schema") != _REMOTE_PROVIDER_ACTIVATION_STATE_SCHEMA
+        or value.get("phase") not in {"staging", "active"}
+        or not isinstance(previous, dict)
+        or not isinstance(previous.get("odsMode"), str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", previous["odsMode"])
+        or not isinstance(previous.get("llmApiUrl"), str)
+        or not previous["llmApiUrl"]
+        or len(previous["llmApiUrl"]) > 2048
+        or any(character in previous["llmApiUrl"] for character in "\r\n\x00")
+        or not _valid_serializable_text_snapshot(previous.get("cloudConfig"))
+        or not _valid_managed_pixel_runtime_contract(previous.get("pixel"))
+        or not _valid_remote_provider_runtime_contract(remote)
+        or not isinstance(value.get("routeFingerprint"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", value["routeFingerprint"])
+    ):
+        raise RuntimeError("Remote-provider activation state contract is invalid")
+    return value
+
+
+def _active_remote_provider_pixel_runtime() -> dict[str, object] | None:
+    """Return the active remote runtime only when every custody join matches.
+
+    The local switchboard remains a rollback route, but it is not the model
+    serving Pixel while a proven remote-provider transaction is active. This
+    projection does no network I/O because Dashboard polls model status often;
+    activation already proved LiteLLM and reconciled Pixel before commit.
+    """
+    try:
+        route = _read_remote_provider_route_state_for_update()
+        route_status = route.get("status")
+        if not isinstance(route_status, dict) or route_status.get("proven") is not True:
+            return None
+        _remote_provider_sanitize_probe_receipt(route_status.get("lastProbe"))
+        runtime = _remote_provider_runtime_contract(route)
+        activation = _read_remote_provider_activation_state()
+        if (
+            not isinstance(activation, dict)
+            or activation.get("phase") != "active"
+            or activation.get("remote") != runtime
+            or activation.get("routeFingerprint")
+            != _remote_provider_route_fingerprint(route)
+        ):
+            return None
+        env = load_env(INSTALL_DIR / ".env")
+        if (
+            str(env.get("ODS_MODE") or "") != "cloud"
+            or str(env.get("LLM_API_URL") or "").rstrip("/")
+            != "http://litellm:4000"
+        ):
+            return None
+        if _managed_pixel_runtime_contract() != runtime:
+            return None
+        return runtime
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _write_remote_provider_activation_state(value: dict) -> None:
+    _atomic_write_text(
+        _remote_provider_activation_state_path(),
+        json.dumps(value, indent=2, sort_keys=True) + "\n",
+        0o600,
+    )
+
+
+def _write_remote_provider_activation_public(value: dict) -> None:
+    safe = {
+        "schema": _REMOTE_PROVIDER_ACTIVATION_STATE_SCHEMA,
+        "active": value.get("active") is True,
+        "gateway": str(value.get("gateway") or ""),
+        "publicModel": str(value.get("publicModel") or ""),
+        "model": str(value.get("model") or ""),
+        "routeFingerprint": str(value.get("routeFingerprint") or ""),
+        "contextLength": value.get("contextLength"),
+        "maxTokens": value.get("maxTokens"),
+        "reasoning": value.get("reasoning"),
+        "pixel": str(value.get("pixel") or ""),
+        "proven": value.get("proven") is True,
+        "updatedAt": _iso_now(),
+    }
+    _atomic_write_text(
+        _remote_provider_activation_public_path(),
+        json.dumps(safe, indent=2, sort_keys=True) + "\n",
+        0o644,
+    )
+
+
+def _managed_pixel_runtime_contract() -> dict[str, object] | None:
+    if _ods_managed_pixel_identity() is None:
+        return None
+    path = INSTALL_DIR / "data" / "pixel" / "onboarding.json"
+    snapshot = _snapshot_text_file(path)
+    if not snapshot.get("exists") or int(snapshot.get("mode") or 0o777) & 0o077:
+        raise RuntimeError("ODS-managed Pixel onboarding contract is missing or unsafe")
+    try:
+        value = json.loads(str(snapshot.get("text") or ""))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("ODS-managed Pixel onboarding contract is invalid") from exc
+    provider = value.get("modelProvider")
+    model_id = value.get("modelId")
+    model_name = value.get("modelName")
+    if provider == "ods-local":
+        if not _valid_pixel_model_name(model_id) or model_name != f"ODS Local {model_id}":
+            raise RuntimeError("ODS-managed Pixel local model identity is invalid")
+        concrete_model = model_id
+    elif provider == "ods-gateway":
+        alias_label = "Current" if model_id == "ods/current" else "Default"
+        display = re.fullmatch(
+            rf"ODS {alias_label} \(([A-Za-z0-9][A-Za-z0-9._+:/ @(),=-]{{0,255}})\)",
+            model_name if isinstance(model_name, str) else "",
+        )
+        if model_id not in {"default", "ods/current"} or display is None:
+            raise RuntimeError("ODS-managed Pixel gateway model identity is invalid")
+        concrete_model = display.group(1)
+    else:
+        raise RuntimeError("ODS-managed Pixel provider identity is invalid")
+    contract = {
+        "model": concrete_model,
+        "contextLength": value.get("modelContextWindow"),
+        "maxTokens": value.get("modelMaxTokens"),
+        "reasoning": value.get("modelReasoning"),
+    }
+    if not _valid_managed_pixel_runtime_contract(contract):
+        raise RuntimeError("ODS-managed Pixel onboarding runtime contract is invalid")
+    return contract
+
+
+def _reconcile_managed_pixel_contract(contract: dict[str, object] | None) -> str:
+    if contract is None:
+        return "not_installed"
+    return _reconcile_ods_managed_pixel_model(
+        str(contract["model"]),
+        int(contract["contextLength"]),
+        max_tokens=int(contract["maxTokens"]),
+        reasoning=bool(contract["reasoning"]),
+    )
+
+
+def _verify_current_remote_provider_consumers(
+    route: dict,
+    runtime: dict[str, object],
+) -> dict[str, object] | None:
+    """Return a fresh receipt only when persisted consumers still match."""
+    env = load_env(INSTALL_DIR / ".env")
+    if (
+        str(env.get("ODS_MODE") or "") != "cloud"
+        or str(env.get("LLM_API_URL") or "").rstrip("/") != "http://litellm:4000"
+    ):
+        return None
+    pixel = _managed_pixel_runtime_contract()
+    if pixel is not None and pixel != runtime:
+        return None
+    try:
+        _verify_litellm_route(env, model="ods/current")
+    except RuntimeError:
+        return None
+    activation = {
+        "active": True,
+        "gateway": "litellm-cloud",
+        "publicModel": "ods/current",
+        "model": runtime["model"],
+        "routeFingerprint": _remote_provider_route_fingerprint(route),
+        "contextLength": runtime["contextLength"],
+        "maxTokens": runtime["maxTokens"],
+        "reasoning": runtime["reasoning"],
+        "pixel": "reconciled" if pixel is not None else "not_installed",
+        "proven": True,
+        "unchanged": True,
+    }
+    _write_remote_provider_activation_public(activation)
+    return activation
+
+
+def _render_remote_provider_cloud_config(route: dict, env: dict[str, str]) -> None:
+    provider = route.get("provider") if isinstance(route.get("provider"), dict) else {}
+    api_key = str(env.get("LITELLM_KEY") or env.get("LITELLM_MASTER_KEY") or "")
+    if not _render_runtime_config(
+        INSTALL_DIR,
+        "litellm-cloud",
+        model=str(env.get("LLM_MODEL") or "default"),
+        gguf_file=str(env.get("GGUF_FILE") or "model.gguf"),
+        lemonade_model_id=str(env.get("LEMONADE_MODEL") or ""),
+        lemonade_api_key=api_key,
+        lemonade_api_base=_runtime_lemonade_api_base(env),
+        llm_base_url=_runtime_llama_api_base(env),
+        ods_mode="cloud",
+        gpu_backend=str(env.get("GPU_BACKEND") or "nvidia"),
+        switchboard_mode=_normal_switchboard_mode(env),
+        remote_llm_enabled=True,
+        remote_llm_transport=str(provider.get("transport") or ""),
+        remote_llm_base_url=str(provider.get("baseUrl") or ""),
+        remote_llm_model=str(provider.get("model") or ""),
+    ):
+        raise RuntimeError("Could not render the remote-provider LiteLLM route")
+
+
+def _activate_remote_provider_route(route: dict) -> dict[str, object]:
+    """Commit a proven egress route to LiteLLM and managed Pixel, or roll back."""
+    runtime = _remote_provider_runtime_contract(route)
+    env_path = INSTALL_DIR / ".env"
+    cloud_path = INSTALL_DIR / "config" / "litellm" / "cloud.yaml"
+    env_snapshot = _snapshot_text_file(env_path)
+    cloud_snapshot = _snapshot_text_file(cloud_path)
+    activation_path = _remote_provider_activation_state_path()
+    activation_public_path = _remote_provider_activation_public_path()
+    activation_snapshot = _snapshot_text_file(activation_path)
+    activation_public_snapshot = _snapshot_text_file(activation_public_path)
+    pixel_before = _managed_pixel_runtime_contract()
+    container_state = _capture_container_state("ods-litellm")
+    if not container_state.get("running"):
+        raise RuntimeError("LiteLLM must be running before a remote provider can become active")
+
+    existing = _read_remote_provider_activation_state()
+    previous = existing.get("previous") if isinstance(existing, dict) else None
+    if not isinstance(previous, dict):
+        env = load_env(env_path)
+        previous = {
+            "odsMode": str(env.get("ODS_MODE") or "local"),
+            "llmApiUrl": str(env.get("LLM_API_URL") or "http://llama-server:8080"),
+            "cloudConfig": _serializable_text_snapshot(cloud_snapshot),
+            "pixel": pixel_before,
+        }
+    candidate_state = {
+        "schema": _REMOTE_PROVIDER_ACTIVATION_STATE_SCHEMA,
+        "phase": "staging",
+        "previous": previous,
+        "remote": runtime,
+        "routeFingerprint": _remote_provider_route_fingerprint(route),
+        "updatedAt": _iso_now(),
+    }
+    pixel_attempted = False
+    litellm_recreated = False
+    try:
+        _write_remote_provider_activation_state(candidate_state)
+        raw_env = str(env_snapshot.get("text") or "")
+        raw_env = _upsert_env_text(raw_env, "ODS_MODE", "cloud")
+        raw_env = _upsert_env_text(raw_env, "LLM_API_URL", "http://litellm:4000")
+        _write_bound_env_text(env_path, raw_env)
+        env = load_env(env_path)
+        _render_remote_provider_cloud_config(route, env)
+        litellm_recreated = _restart_existing_container(
+            "ods-litellm", container_state, recreate=True,
+        )
+        if not litellm_recreated:
+            raise RuntimeError("LiteLLM route could not be recreated")
+        _wait_for_container_health("ods-litellm")
+        _verify_litellm_route(env, model="ods/current")
+        pixel_attempted = pixel_before is not None
+        pixel_status = _reconcile_managed_pixel_contract(runtime)
+        activation_public = {
+            "active": True,
+            "gateway": "litellm-cloud",
+            "publicModel": "ods/current",
+            "model": runtime["model"],
+            "routeFingerprint": candidate_state["routeFingerprint"],
+            "contextLength": runtime["contextLength"],
+            "maxTokens": runtime["maxTokens"],
+            "reasoning": runtime["reasoning"],
+            "pixel": pixel_status,
+            "proven": True,
+        }
+        candidate_state["phase"] = "active"
+        candidate_state["updatedAt"] = _iso_now()
+        _write_remote_provider_activation_state(candidate_state)
+        # Publish readiness only after the private recovery record commits.
+        # A crash between these writes therefore degrades status safely.
+        _write_remote_provider_activation_public(activation_public)
+        return activation_public
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        try:
+            _restore_bound_env_file(env_path, env_snapshot)
+            _restore_text_file(cloud_path, cloud_snapshot)
+            _restore_text_file(activation_path, activation_snapshot)
+            _restore_text_file(activation_public_path, activation_public_snapshot)
+        except Exception as rollback_exc:
+            rollback_errors.append(f"configuration: {rollback_exc}")
+        if litellm_recreated:
+            try:
+                _restore_container_state("ods-litellm", container_state, recreate=True)
+                _wait_for_container_health("ods-litellm")
+            except Exception as rollback_exc:
+                rollback_errors.append(f"LiteLLM: {rollback_exc}")
+        if pixel_attempted:
+            try:
+                _reconcile_managed_pixel_contract(pixel_before)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"Pixel: {rollback_exc}")
+        detail = f"Remote provider consumer activation failed: {exc}"
+        if rollback_errors:
+            detail += "; rollback failed: " + "; ".join(rollback_errors)
+        raise RuntimeError(detail) from exc
+
+
+def _deactivate_remote_provider_route() -> dict[str, object]:
+    """Restore the pre-remote gateway and Pixel route from private state."""
+    activation = _read_remote_provider_activation_state()
+    if activation is None:
+        return {"active": False, "restored": False, "reason": "not_activated"}
+    previous = activation["previous"]
+    env_path = INSTALL_DIR / ".env"
+    cloud_path = INSTALL_DIR / "config" / "litellm" / "cloud.yaml"
+    activation_path = _remote_provider_activation_state_path()
+    activation_public_path = _remote_provider_activation_public_path()
+    env_snapshot = _snapshot_text_file(env_path)
+    cloud_snapshot = _snapshot_text_file(cloud_path)
+    activation_snapshot = _snapshot_text_file(activation_path)
+    activation_public_snapshot = _snapshot_text_file(activation_public_path)
+    pixel_before = _managed_pixel_runtime_contract()
+    container_state = _capture_container_state("ods-litellm")
+    litellm_recreated = False
+    pixel_attempted = False
+    try:
+        raw_env = str(env_snapshot.get("text") or "")
+        raw_env = _upsert_env_text(raw_env, "ODS_MODE", str(previous["odsMode"]))
+        raw_env = _upsert_env_text(raw_env, "LLM_API_URL", str(previous["llmApiUrl"]))
+        _write_bound_env_text(env_path, raw_env)
+        cloud_config = previous.get("cloudConfig")
+        if not isinstance(cloud_config, dict):
+            raise RuntimeError("Remote-provider rollback is missing the prior cloud config")
+        _restore_text_file(cloud_path, cloud_config)
+        litellm_recreated = _restart_existing_container(
+            "ods-litellm", container_state, recreate=True,
+        )
+        if not litellm_recreated:
+            raise RuntimeError("LiteLLM route could not be restored")
+        _wait_for_container_health("ods-litellm")
+        restored_env = load_env(env_path)
+        _verify_litellm_route(restored_env, model="ods/current")
+        previous_pixel = previous.get("pixel")
+        pixel_attempted = previous_pixel is not None
+        pixel_status = _reconcile_managed_pixel_contract(previous_pixel)
+        _remove_remote_provider_file(activation_path)
+        _remove_remote_provider_file(activation_public_path)
+        return {
+            "active": False,
+            "restored": True,
+            "mode": previous["odsMode"],
+            "pixel": pixel_status,
+            "proven": True,
+        }
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        try:
+            _restore_bound_env_file(env_path, env_snapshot)
+            _restore_text_file(cloud_path, cloud_snapshot)
+            _restore_text_file(activation_path, activation_snapshot)
+            _restore_text_file(activation_public_path, activation_public_snapshot)
+        except Exception as rollback_exc:
+            rollback_errors.append(f"configuration: {rollback_exc}")
+        if litellm_recreated:
+            try:
+                _restore_container_state("ods-litellm", container_state, recreate=True)
+                _wait_for_container_health("ods-litellm")
+            except Exception as rollback_exc:
+                rollback_errors.append(f"LiteLLM: {rollback_exc}")
+        if pixel_attempted:
+            try:
+                _reconcile_managed_pixel_contract(pixel_before)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"Pixel: {rollback_exc}")
+        detail = f"Remote provider deactivation failed: {exc}"
+        if rollback_errors:
+            detail += "; rollback failed: " + "; ".join(rollback_errors)
+        raise RuntimeError(detail) from exc
+
+
+def _remote_provider_probe_lifecycle_test(payload: dict, plan: dict) -> dict:
+    if _probe_remote_provider_direct is None:
+        raise RuntimeError("Remote provider probe helper is unavailable")
+    if _remote_provider_public_probe_receipt is None:
+        raise RuntimeError("Remote provider probe receipt helper is unavailable")
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    secret_values = _remote_provider_secret_values(payload, plan)
+    probe_result = _probe_remote_provider_direct(
+        route,
+        provider_secret=secret_values.get("REMOTE_LLM_API_KEY", ""),
+    )
+    return _remote_provider_public_probe_receipt(
+        probe_result,
+        verified_at=_iso_now(),
+    )
+
+
+def _write_remote_provider_route_state(
+    plan: dict,
+    *,
+    probe_receipt: dict | None = None,
+    resume: dict | None = None,
+) -> None:
+    state = _remote_provider_route_state_from_plan(
+        plan,
+        probe_receipt=probe_receipt,
+        resume=resume,
+    )
+    _atomic_write_text(
+        _remote_provider_route_state_path(),
+        json.dumps(state, indent=2, sort_keys=True) + "\n",
+        0o644,
+    )
+
+
+def _write_remote_provider_secret(ref: str, value: str) -> None:
+    uid, gid = _remote_provider_secret_owner()
+    mode = 0o640 if ref in _REMOTE_PROVIDER_CONTAINER_SECRET_REFS else 0o600
+    _atomic_write_text(
+        _remote_provider_secret_path(ref),
+        value.rstrip("\r\n") + "\n",
+        mode,
+        uid,
+        gid,
+    )
+
+
+def _repair_remote_provider_secret_permissions() -> list[str]:
+    """Migrate legacy provider-consumed secrets from 0600 to safe 0640.
+
+    Existing installations may have secrets written before provider services
+    received the installation data group. Never follow links or touch a file
+    owned by another account when the host agent is unprivileged. A failure is
+    logged per file so unrelated host-agent operations remain available while
+    the remote route remains naturally fail-closed.
+    """
+    if os.name == "nt" or not hasattr(os, "fchmod"):
+        return []
+    try:
+        effective_uid = os.geteuid()
+    except (AttributeError, OSError):
+        return []
+    try:
+        effective_gid = os.getegid()
+    except (AttributeError, OSError):
+        return []
+    desired_uid = 0 if effective_uid == 0 else effective_uid
+    desired_gid = _REMOTE_PROVIDER_EGRESS_GID if effective_uid == 0 else effective_gid
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        provider_root_fd = os.open(_remote_provider_root(), directory_flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Could not safely open remote-provider state directory: %s", exc)
+        return []
+    try:
+        try:
+            secret_dir_fd = os.open("secrets", directory_flags, dir_fd=provider_root_fd)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            logger.warning("Could not safely open remote-provider secret directory: %s", exc)
+            return []
+        try:
+            repaired: list[str] = []
+            file_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            for ref in sorted(_REMOTE_PROVIDER_CONTAINER_SECRET_REFS):
+                filename = _REMOTE_PROVIDER_SECRET_REF_TO_FILENAME[ref]
+                try:
+                    before = os.stat(filename, dir_fd=secret_dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    logger.warning("Could not inspect remote-provider secret %s: %s", ref, exc)
+                    continue
+                if stat_mod.S_ISLNK(before.st_mode) or not stat_mod.S_ISREG(before.st_mode):
+                    logger.warning("Refusing to repair unsafe remote-provider secret %s", ref)
+                    continue
+                if effective_uid != 0 and before.st_uid != desired_uid:
+                    logger.warning(
+                        "Cannot repair remote-provider secret %s owned by another user", ref
+                    )
+                    continue
+                if (
+                    stat_mod.S_IMODE(before.st_mode) == 0o640
+                    and before.st_uid == desired_uid
+                    and before.st_gid == desired_gid
+                ):
+                    continue
+                try:
+                    descriptor = os.open(filename, file_flags, dir_fd=secret_dir_fd)
+                    try:
+                        current = os.fstat(descriptor)
+                        if (
+                            not stat_mod.S_ISREG(current.st_mode)
+                            or current.st_dev != before.st_dev
+                            or current.st_ino != before.st_ino
+                            or current.st_uid != before.st_uid
+                            or current.st_gid != before.st_gid
+                        ):
+                            raise RuntimeError("secret changed during permission repair")
+                        if current.st_uid != desired_uid or current.st_gid != desired_gid:
+                            os.fchown(descriptor, desired_uid, desired_gid)
+                        os.fchmod(descriptor, 0o640)
+                        final = os.fstat(descriptor)
+                        if (
+                            final.st_uid != desired_uid
+                            or final.st_gid != desired_gid
+                            or stat_mod.S_IMODE(final.st_mode) != 0o640
+                        ):
+                            raise RuntimeError("secret permission repair did not persist")
+                    finally:
+                        os.close(descriptor)
+                except (OSError, RuntimeError) as exc:
+                    logger.warning("Could not repair remote-provider secret %s: %s", ref, exc)
+                    continue
+                repaired.append(ref)
+                logger.info("Repaired remote-provider secret permissions for %s", ref)
+            return repaired
+        finally:
+            os.close(secret_dir_fd)
+    finally:
+        os.close(provider_root_fd)
+
+
+def _remove_remote_provider_file(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to remove symlinked remote-provider file: {path}")
+    path.unlink(missing_ok=True)
+
+
+def _remote_provider_mutation_paths(action: str) -> list[Path]:
+    paths = [
+        _remote_provider_route_state_path(),
+        _remote_provider_activation_public_path(),
+    ]
+    if action in {"configure", "disable", "remove"}:
+        paths.append(_remote_provider_profile_path())
+    if action == "remove":
+        paths.extend(
+            _remote_provider_secret_path(ref)
+            for ref in _REMOTE_PROVIDER_SECRET_REF_TO_FILENAME
+        )
+    return list(dict.fromkeys(paths))
+
+
+def _restore_remote_provider_snapshots(snapshots: dict[Path, dict]) -> None:
+    for path, snapshot in reversed(list(snapshots.items())):
+        _restore_text_file(path, snapshot)
+    _repair_remote_provider_secret_permissions()
+
+
+def _apply_remote_provider_lifecycle_operation(payload: dict, plan: dict) -> dict:
+    action = str(plan.get("action") or "")
+    result = json.loads(json.dumps(plan))
+    result["applied"] = False
+    result["staged"] = False
+    result["mutated"] = action in {"configure", "enable", "disable", "remove"}
+    result["rollback"] = {"attempted": False, "ok": None}
+    probe_receipt = None
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    saved_state = None
+    resume = None
+    if action in {"enable", "disable"}:
+        try:
+            saved_state = _read_remote_provider_route_state_document()
+        except RuntimeError:
+            if action == "enable":
+                raise
+    if action == "enable":
+        if saved_state.get("enabled") is True:
+            if isinstance(saved_state.get("resume"), dict):
+                resume = saved_state["resume"]
+            profile_route = _remote_provider_profile_route(saved_state)
+            plan = _remote_provider_plan_from_profile_route(profile_route)
+            route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+            route_status = saved_state.get("status")
+            runtime = _remote_provider_runtime_contract(route)
+            active_runtime = _active_remote_provider_pixel_runtime()
+            if (
+                isinstance(route_status, dict)
+                and route_status.get("proven") is True
+                and active_runtime == runtime
+            ):
+                result["applied"] = True
+                result["unchanged"] = True
+                result["mutated"] = False
+                return result
+        else:
+            resume = saved_state.get("resume")
+            plan = _read_remote_provider_profile(resume)
+            route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    ssh_configure = action == "configure" and route.get("transport") == "ssh"
+    ssh_enable = action == "enable" and route.get("transport") == "ssh"
+    if action in {"configure", "test"} and not ssh_configure:
+        probe_receipt = _remote_provider_probe_lifecycle_test(payload, plan)
+        result["probe"] = probe_receipt
+    if action == "enable" and not ssh_enable:
+        probe_receipt = _probe_saved_remote_provider_route(plan)
+        result["probe"] = probe_receipt
+    if ssh_configure or ssh_enable:
+        result["proof"] = {
+            "required": True,
+            "status": "pending",
+            "reason": "pending-ssh-tunnel-proof",
+            "boundary": "remote-provider-egress",
+        }
+    if action == "test":
+        return result
+
+    if action not in {"configure", "enable", "disable", "remove"}:
+        raise _RemoteProviderApplyError(
+            f"Unsupported remote-provider lifecycle action: {action}",
+            result["rollback"],
+        )
+
+    if action == "configure":
+        secret_values = _remote_provider_secret_values(payload, plan)
+        mutation_paths = [
+            _remote_provider_route_state_path(),
+            _remote_provider_activation_public_path(),
+            _remote_provider_profile_path(),
+        ]
+        mutation_paths.extend(_remote_provider_secret_path(ref) for ref in secret_values)
+        mutation_paths = list(dict.fromkeys(mutation_paths))
+    else:
+        secret_values = {}
+        mutation_paths = _remote_provider_mutation_paths(action)
+
+    snapshots: dict[Path, dict] = {}
+    mutation_started = False
+    try:
+        snapshots = {path: _snapshot_text_file(path) for path in mutation_paths}
+        # A prior receipt must never describe a route while that route is being
+        # replaced, disabled, or removed. Outer rollback restores it on error.
+        _remove_remote_provider_file(_remote_provider_activation_public_path())
+        mutation_started = True
+        if action == "configure":
+            for ref, secret in secret_values.items():
+                _write_remote_provider_secret(ref, secret)
+                mutation_started = True
+            _write_remote_provider_profile(route)
+            mutation_started = True
+            _write_remote_provider_route_state(plan, probe_receipt=probe_receipt)
+            mutation_started = True
+            if ssh_configure:
+                result["staged"] = True
+            else:
+                result["activation"] = _activate_remote_provider_route(route)
+                result["applied"] = True
+        elif action == "enable":
+            _write_remote_provider_route_state(
+                plan,
+                probe_receipt=probe_receipt,
+                resume=resume,
+            )
+            mutation_started = True
+            if ssh_enable:
+                result["staged"] = True
+            else:
+                result["activation"] = _activate_remote_provider_route(route)
+                result["applied"] = True
+        elif action == "disable":
+            if isinstance(saved_state, dict) and saved_state.get("enabled") is True:
+                try:
+                    resume = _write_remote_provider_profile(saved_state)
+                    mutation_started = True
+                except RuntimeError as exc:
+                    # Disabling is the fail-safe escape hatch. A malformed or
+                    # partially written route must not prevent restoration of
+                    # the local model path merely because it cannot be saved
+                    # for later reactivation.
+                    logger.warning(
+                        "Remote-provider route could not be preserved while disabling: %s",
+                        exc,
+                    )
+                    prior_resume = saved_state.get("resume")
+                    if isinstance(prior_resume, dict):
+                        try:
+                            _read_remote_provider_profile(prior_resume)
+                            resume = prior_resume
+                        except RuntimeError:
+                            resume = None
+            elif isinstance(saved_state, dict) and isinstance(saved_state.get("resume"), dict):
+                try:
+                    _read_remote_provider_profile(saved_state["resume"])
+                    resume = saved_state["resume"]
+                except RuntimeError as exc:
+                    # A stale pointer can result from an interrupted configure
+                    # between the private-profile and public-state commits.
+                    # Pause safely and require configure once to rebuild it.
+                    logger.warning(
+                        "Remote-provider saved route could not be retained while disabling: %s",
+                        exc,
+                    )
+            _write_remote_provider_route_state(plan, resume=resume)
+            mutation_started = True
+            result["activation"] = _deactivate_remote_provider_route()
+            result["applied"] = True
+        elif action == "remove":
+            for path in mutation_paths:
+                _remove_remote_provider_file(path)
+                mutation_started = True
+            result["activation"] = _deactivate_remote_provider_route()
+            result["applied"] = True
+    except Exception as exc:
+        rollback = {"attempted": False, "ok": None}
+        if mutation_started and snapshots:
+            rollback["attempted"] = True
+            try:
+                _restore_remote_provider_snapshots(snapshots)
+            except Exception as rollback_exc:
+                rollback["ok"] = False
+                raise _RemoteProviderApplyError(
+                    f"Remote provider apply failed: {exc}; rollback failed: {rollback_exc}",
+                    rollback,
+                ) from exc
+            rollback["ok"] = True
+        raise _RemoteProviderApplyError(
+            f"Remote provider apply failed: {exc}",
+            rollback,
+        ) from exc
+
+    return result
+
+
+def _assert_text_file_matches_snapshot(path: Path, snapshot: dict) -> None:
+    """Fail before mutation when a captured config changed concurrently."""
+    current = _snapshot_text_file(path)
+    if bool(current.get("exists")) != bool(snapshot.get("exists")):
+        raise RuntimeError(f"Configuration changed during model activation: {path}")
+    if not current.get("exists"):
+        return
+    expected = snapshot.get("bytes")
+    if not isinstance(expected, bytes):
+        expected = str(snapshot.get("text") or "").encode("utf-8")
+    if (
+        current.get("bytes") != expected
+        or current.get("mode") != snapshot.get("mode")
+        or current.get("uid") != snapshot.get("uid")
+        or current.get("gid") != snapshot.get("gid")
+    ):
+        raise RuntimeError(f"Configuration changed during model activation: {path}")
+
+
+def _env_assignment(key: str, value: str) -> str:
+    """Serialize one shell-sourceable dotenv assignment without expansion."""
+    if any(character in value for character in "\r\n\x00"):
+        raise ValueError(f"Invalid newline or NUL in {key}")
+    return f"{key}={shlex.quote(value)}"
+
+
+def _upsert_env_text(raw_text: str, key: str, value: str) -> str:
+    """Return env text with one canonical ``KEY=value`` entry."""
+    assignment = _env_assignment(key, value)
+    output = []
+    written = False
+    for line in raw_text.splitlines():
+        left, separator, _ = line.partition("=")
+        line_key = left.strip() if separator and not line.lstrip().startswith("#") else None
+        if line_key == key:
+            if not written:
+                output.append(assignment)
+                written = True
+            continue
+        output.append(line)
+    if not written:
+        output.append(assignment)
+    return "\n".join(output) + "\n"
+
+
+def _upsert_env_value(env_path: Path, key: str, value: str) -> None:
+    """Persist one simple ``KEY=value`` entry without disturbing other lines."""
+    raw_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    _write_bound_env_text(env_path, _upsert_env_text(raw_text, key, value))
+
+
+def _write_activation_config_file(path: Path, content: str) -> None:
+    """Write an install-owned config file, repairing directory/file confusion."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.is_dir():
+        shutil.rmtree(path)
+    tmp = path.with_name(f".{path.name}.tmp")
+    if tmp.exists() and tmp.is_dir():
+        shutil.rmtree(tmp)
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def _normalize_ods_mode(value) -> str:
+    """Return a supported ODS mode or ``unknown`` for missing/invalid input."""
+    mode = str(value or "").strip().lower()
+    return mode if mode in _ODS_MODES else "unknown"
+
+
+def _model_activation_modes(persisted_env: dict) -> tuple[str, str]:
+    """Return immutable startup mode and current persisted configured mode."""
+    configured_mode = _normalize_ods_mode(persisted_env.get("ODS_MODE"))
+    if STARTUP_ODS_MODE is None:
+        # Direct unit calls predate startup-mode initialization. Keep their
+        # historical local default; main() always initializes the real process.
+        if configured_mode == "unknown" and not persisted_env.get("ODS_MODE"):
+            configured_mode = "local"
+        effective_mode = configured_mode
+    else:
+        effective_mode = _normalize_ods_mode(STARTUP_ODS_MODE)
+    return effective_mode, configured_mode
+
+
+def _model_activation_mode_denial(
+    effective_mode: str,
+    configured_mode: str,
+) -> dict[str, str] | None:
+    """Describe why this host process cannot safely perform a model swap."""
+    effective_mode = _normalize_ods_mode(effective_mode)
+    configured_mode = _normalize_ods_mode(configured_mode)
+    if "unknown" in {effective_mode, configured_mode}:
+        code = "ods_mode_unknown"
+        reason = "mode_unknown"
+        message = (
+            "Local model activation is unavailable because the effective or "
+            "configured ODS mode is unknown."
+        )
+    elif effective_mode != configured_mode:
+        code = "ods_mode_mismatch"
+        reason = "mode_mismatch"
+        message = (
+            f"Local model activation is unavailable because effective mode "
+            f"'{effective_mode}' does not match configured mode '{configured_mode}'."
+        )
+    elif effective_mode not in _LOCAL_MODEL_MODES:
+        code = "local_mode_required"
+        reason = "effective_mode_not_local"
+        message = (
+            f"Local model activation is unavailable while effective ODS mode "
+            f"is '{effective_mode}'."
+        )
+    else:
+        return None
+
+    return {
+        "error": "local_mode_required",
+        "code": code,
+        "reason": reason,
+        "message": message,
+        "effectiveMode": effective_mode,
+        "configuredMode": configured_mode,
+    }
+
+
+def _resolve_requested_tier_contract(tier: str, env: dict) -> dict[str, str]:
+    """Resolve CLI tier metadata through the installed canonical tier map."""
+    tier_map = INSTALL_DIR / "installers" / "lib" / "tier-map.sh"
+    if not tier_map.is_file():
+        raise RuntimeError(f"Installed tier map is unavailable: {tier_map}")
+    bash = _find_usable_bash()
+    if not bash:
+        raise RuntimeError("A usable Bash executable is required to validate tier metadata")
+    script = r'''
+set -euo pipefail
+error() { printf '%s\n' "$*" >&2; return 1; }
+source "$1"
+TIER="$2"
+MODEL_PROFILE="$3"
+HOST_ARCH="$4"
+resolve_tier_config
+printf 'GGUF_FILE=%s\nMAX_CONTEXT=%s\nLLM_MODEL=%s\n' \
+    "$GGUF_FILE" "$MAX_CONTEXT" "$LLM_MODEL"
+'''
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            script,
+            "ods-tier-contract",
+            str(tier_map),
+            tier,
+            str(env.get("MODEL_PROFILE") or "qwen"),
+            str(env.get("HOST_ARCH") or platform.machine() or "amd64"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not resolve tier {tier}: {detail[:300]}")
+    values = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+    if not values.get("GGUF_FILE") or not str(values.get("MAX_CONTEXT") or "").isdigit():
+        raise RuntimeError(f"Tier {tier} produced an incomplete model contract")
+    return values
 
 
 def load_core_service_ids(config_path: Path) -> set:
@@ -285,14 +4640,27 @@ def _detect_docker_bridge_gateway() -> str:
     return _detect_docker_network_gateway("bridge")
 
 
+def _running_under_wsl(
+    system_name: str | None = None,
+    kernel_release: str | None = None,
+) -> bool:
+    """Return whether this process is running in a WSL Linux kernel."""
+    if (system_name or platform.system()) != "Linux":
+        return False
+    release = kernel_release if kernel_release is not None else platform.release()
+    return "microsoft" in str(release).casefold()
+
+
 def _resolve_agent_bind_addr(env: dict, system_name: str | None = None) -> str:
     """Resolve the host-agent bind address without exposing LAN by default."""
+    system_name = system_name or platform.system()
     explicit = env.get("ODS_AGENT_BIND", "").strip()
     if explicit:
+        if system_name == "Darwin" and explicit == "::":
+            return "0.0.0.0"
         return explicit
 
-    system_name = system_name or platform.system()
-    if system_name in ("Darwin", "Windows"):
+    if system_name in ("Darwin", "Windows") or _running_under_wsl(system_name):
         return "127.0.0.1"
 
     if system_name == "Linux":
@@ -308,6 +4676,62 @@ def _resolve_agent_bind_addr(env: dict, system_name: str | None = None) -> str:
     return "127.0.0.1"
 
 
+def _macos_direct_bind_conflicts_with_bridge(
+    env: dict,
+    bind_addr: str,
+    system_name: str | None = None,
+) -> bool:
+    """Return whether a native macOS bind supersedes the Colima bridge."""
+    if (system_name or platform.system()) != "Darwin":
+        return False
+
+    bind_addr = str(bind_addr or "").strip()
+    gateway_addr = str(env.get("ODS_MACOS_HOST_GATEWAY") or "").strip()
+    return (
+        bind_addr in {"0.0.0.0", "::"}
+        or bool(gateway_addr and bind_addr == gateway_addr)
+    )
+
+
+def _disable_conflicting_macos_bridge(env: dict, bind_addr: str, label: str) -> bool:
+    """Best-effort bootout of a bridge that would collide with a direct bind."""
+    if not _macos_direct_bind_conflicts_with_bridge(env, bind_addr):
+        return False
+
+    service_target = f"gui/{os.getuid()}/{label}"
+    try:
+        result = subprocess.run(
+            ["launchctl", "bootout", service_target],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Could not disable conflicting macOS bridge %s before binding %s; continuing: %s",
+            label,
+            bind_addr,
+            exc,
+        )
+        return False
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() or "no output"
+        logger.warning(
+            "Could not disable conflicting macOS bridge %s before binding %s "
+            "(launchctl exit %d: %s); continuing",
+            label,
+            bind_addr,
+            result.returncode,
+            detail,
+        )
+        return False
+
+    logger.info("Disabled conflicting macOS bridge %s before binding %s", label, bind_addr)
+    return True
+
+
 def invalidate_compose_cache() -> None:
     """Drop the saved .compose-flags cache so the next resolve re-runs the script."""
     (INSTALL_DIR / ".compose-flags").unlink(missing_ok=True)
@@ -321,7 +4745,9 @@ def resolve_compose_flags() -> list:
             return raw.split()
 
     script = INSTALL_DIR / "scripts" / "resolve-compose-stack.sh"
-    # Contract note: every resolver launch below must include --gpu-count.
+    # Contract note: every resolver launch below must include --gpu-count and
+    # the persisted ODS_MODE. Extension toggles invalidate the cache while the
+    # agent process keeps running, so os.environ may not reflect the install.
     if not script.exists():
         raise RuntimeError(f"resolve-compose-stack.sh not found at {script}")
     bash = _find_usable_bash()
@@ -336,13 +4762,18 @@ def resolve_compose_flags() -> list:
     if platform.system() == "Windows":
         _ensure_windows_resolver_pyyaml(sys.executable)
         env["ODS_PYTHON_CMD"] = _to_bash_path(Path(sys.executable))
+    install_env = load_env(INSTALL_DIR / ".env")
+    ods_mode = install_env.get("ODS_MODE", "").strip() or "local"
     cmd = [
         bash, _to_bash_path(script),
         "--script-dir", _to_bash_path(INSTALL_DIR),
         "--tier", TIER,
         "--gpu-backend", GPU_BACKEND,
         "--gpu-count", GPU_COUNT,
+        "--ods-mode", ods_mode,
     ]
+    if platform.system() == "Windows" and not _windows_whisper_cuda_supported(install_env):
+        cmd.extend(["--skip-gpu-overlays", "whisper"])
     try:
         result = subprocess.run(
             cmd,
@@ -510,10 +4941,68 @@ def _precreate_data_dirs(service_id: str):
                 logger.warning("Failed to pre-create %s: %s", dir_path, e)
 
 
+_ROOTLESS_BIND_OWNERSHIP_SERVICES = {
+    "ape",
+    "comfyui",
+    "hermes",
+    "langfuse",
+    "n8n",
+    "privacy-shield",
+    "token-spy",
+    "whisper",
+}
+
+
+def _repair_rootless_data_ownership(service_id: str) -> None:
+    """Apply the built-in rootless bind-mount ownership contract before start."""
+    if platform.system() != "Linux" or service_id not in _ROOTLESS_BIND_OWNERSHIP_SERVICES:
+        return
+
+    helper = INSTALL_DIR / "lib" / "rootless-ownership.sh"
+    if not helper.is_file():
+        raise RuntimeError(f"Rootless ownership helper not found: {helper}")
+    bash = _find_usable_bash()
+    if not bash:
+        raise RuntimeError("Bash is required for Docker rootless ownership repair")
+
+    try:
+        result = subprocess.run(
+            [bash, str(helper), str(INSTALL_DIR), service_id],
+            cwd=str(INSTALL_DIR),
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_START,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f"Rootless ownership repair could not run for {service_id}: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "unknown error").strip()
+        raise RuntimeError(
+            f"Rootless ownership repair failed for {service_id}: {detail[-500:]}"
+        )
+
+
 def docker_compose_action(service_id: str, action: str) -> tuple:
     flags = resolve_compose_flags()
+    compose_env = os.environ.copy()
     if action == "start":
+        if service_id == "ods-proxy":
+            ok, error = _prepare_proxy_auth_start(flags)
+            if not ok:
+                return False, error
+        elif service_id == "open-webui" and _proxy_compose_enabled():
+            ok, error = _persist_proxy_auth_required()
+            if not ok:
+                return False, error
+            compose_env["WEBUI_AUTH"] = "true"
         _precreate_data_dirs(service_id)
+        try:
+            _repair_rootless_data_ownership(service_id)
+        except RuntimeError as exc:
+            return False, str(exc)
         cmd = ["docker", "compose"] + flags + ["up", "-d", service_id]
     elif action == "stop":
         cmd = ["docker", "compose"] + flags + ["stop", service_id]
@@ -523,11 +5012,68 @@ def docker_compose_action(service_id: str, action: str) -> tuple:
     try:
         result = subprocess.run(
             cmd, cwd=str(INSTALL_DIR),
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=timeout, env=compose_env,
         )
         return (True, "") if result.returncode == 0 else (False, result.stderr[:500])
     except subprocess.TimeoutExpired:
         return False, f"Docker compose operation timed out ({timeout}s)"
+
+
+def _proxy_compose_enabled() -> bool:
+    """Return whether the current compose stack includes ods-proxy."""
+    return any(
+        root != Path() and (root / "ods-proxy" / "compose.yaml").is_file()
+        for root in (EXTENSIONS_DIR, USER_EXTENSIONS_DIR)
+    )
+
+
+def _persist_proxy_auth_required() -> tuple[bool, str]:
+    """Persist network-safe Open WebUI auth while serializing .env writers."""
+    env_path = INSTALL_DIR / ".env"
+    if not env_path.is_file():
+        return False, f"Cannot enable network access without {env_path}"
+
+    try:
+        with _model_activate_lock:
+            raw_text = env_path.read_text(encoding="utf-8")
+            new_text = _upsert_env_text(raw_text, "WEBUI_AUTH", "true")
+            if new_text != raw_text:
+                _write_bound_env_text(env_path, new_text)
+                logger.info("Enforced WEBUI_AUTH=true for network-accessible ODS")
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        return False, f"Could not enforce proxy authentication: {exc}"
+    return True, ""
+
+
+def _prepare_proxy_auth_start(flags: list[str]) -> tuple[bool, str]:
+    """Persist network-safe auth and apply it before exposing ods-proxy."""
+    ok, error = _persist_proxy_auth_required()
+    if not ok:
+        return False, error
+
+    compose_env = os.environ.copy()
+    compose_env["WEBUI_AUTH"] = "true"
+    try:
+        result = subprocess.run(
+            ["docker", "compose"] + flags
+            + ["up", "-d", "--no-deps", "--force-recreate", "open-webui"],
+            cwd=str(INSTALL_DIR),
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_START,
+            env=compose_env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, (
+            "Open WebUI authentication preflight timed out; ods-proxy was not started"
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "unknown error").strip()
+        return False, (
+            "Could not recreate Open WebUI with authentication; "
+            f"ods-proxy was not started: {detail[-500:]}"
+        )
+    return True, ""
 
 
 def validate_core_recreate_ids(service_ids: list[str]) -> tuple[bool, str]:
@@ -554,10 +5100,16 @@ def docker_compose_recreate(service_ids: list[str]) -> tuple:
 
     flags = resolve_compose_flags()
     cmd = ["docker", "compose"] + flags + ["up", "-d", "--no-deps", "--force-recreate"] + service_ids
+    compose_env = os.environ.copy()
+    for key in ("GGUF_FILE", "LLM_MODEL", "LEMONADE_MODEL", "MAX_CONTEXT", "CTX_SIZE"):
+        compose_env.pop(key, None)
+    if "open-webui" in service_ids and _proxy_compose_enabled():
+        compose_env["WEBUI_AUTH"] = "true"
     try:
         result = subprocess.run(
             cmd, cwd=str(INSTALL_DIR),
             capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_START,
+            env=compose_env,
         )
         return (True, "") if result.returncode == 0 else (False, result.stderr[:500] or result.stdout[:500])
     except subprocess.TimeoutExpired:
@@ -600,6 +5152,493 @@ def _parse_mem_value(s: str) -> float:
     return 0.0
 
 
+def _normalize_gpu_name(value: str) -> str:
+    value = re.sub(r"\s*[x\u00d7]\s*\d+$", "", str(value or "").strip(), flags=re.IGNORECASE)
+    value = re.sub(r"^(amd|nvidia)\s+", "", value, flags=re.IGNORECASE)
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def _is_windows_amd_integrated_gpu_name(value: str) -> bool:
+    """Mirror the installer classifier used to exclude display-only iGPUs."""
+    name = str(value or "").strip()
+    return any(re.search(pattern, name, re.IGNORECASE) for pattern in (
+        r"\bRadeon(?:\(TM\))?\s+Graphics$",
+        r"\bRadeon(?:\(TM\))?\s+\d{3,4}[MS](?:\s+Graphics)?$",
+        r"\bRadeon(?:\(TM\))?\s+(?:RX\s+)?Vega\s+\d{1,2}\s+Graphics$",
+        r"\bStrix\s+Halo\b",
+    ))
+
+
+def _is_windows_amd_discrete_gpu_name(value: str) -> bool:
+    name = str(value or "").strip()
+    if _is_windows_amd_integrated_gpu_name(name):
+        return False
+    return bool(re.search(r"\b(?:AMD\s+)?Radeon\b|\bFirePro\b", name, re.IGNORECASE))
+
+
+def _select_windows_gpu_adapters(adapters: list[dict], configured_name: str = "") -> list[dict]:
+    """Select the configured hardware GPU without accidentally choosing an iGPU."""
+    hardware = [item for item in adapters if not item.get("software")]
+    backend = str(GPU_BACKEND or "").casefold()
+    vendor_id = 0x1002 if backend == "amd" else 0x10DE if backend == "nvidia" else None
+    vendor_matches = [item for item in hardware if item.get("vendor_id") == vendor_id]
+    candidates = vendor_matches or hardware
+    if not candidates:
+        return []
+
+    wanted = _normalize_gpu_name(configured_name)
+    # The Windows env historically persisted only the primary AMD name, not
+    # GPU_COUNT. Treat all discrete Radeon adapters as the compute set even if
+    # they are different models; the name still helps on integrated-only hosts.
+    if backend == "amd":
+        discrete = [
+            item for item in candidates
+            if _is_windows_amd_discrete_gpu_name(item.get("name", ""))
+        ]
+        if discrete:
+            return discrete
+        if wanted:
+            named = [
+                item for item in candidates
+                if _normalize_gpu_name(item.get("name", "")) == wanted
+            ]
+            if named:
+                return named
+        return candidates
+
+    if wanted:
+        named = [item for item in candidates if _normalize_gpu_name(item.get("name", "")) == wanted]
+        if named:
+            try:
+                expected_count = max(1, int(GPU_COUNT or "1"))
+            except ValueError:
+                expected_count = 1
+            return sorted(named, key=lambda item: item.get("memory_total_mb", 0), reverse=True)[:expected_count]
+
+    # The Windows env historically omitted GPU_COUNT/HOST_GPU_NAME. Infer the
+    # compute set from hardware rather than silently collapsing dual Radeon
+    # systems to one adapter. On hybrid laptops, integrated Radeon Graphics is
+    # display hardware and must not become a peer when a discrete Radeon exists.
+    try:
+        expected_count = max(1, int(GPU_COUNT or "1"))
+    except ValueError:
+        expected_count = 1
+    return sorted(
+        candidates, key=lambda item: item.get("memory_total_mb", 0), reverse=True,
+    )[:expected_count]
+
+
+def _windows_dxgi_adapters() -> list[dict]:
+    """Enumerate Windows hardware adapters with stable DXGI LUIDs."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class DXGIAdapterDesc1(ctypes.Structure):
+            _fields_ = [
+                ("Description", wintypes.WCHAR * 128),
+                ("VendorId", wintypes.UINT), ("DeviceId", wintypes.UINT),
+                ("SubSysId", wintypes.UINT), ("Revision", wintypes.UINT),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID), ("Flags", wintypes.UINT),
+            ]
+
+        def make_guid(value: str) -> GUID:
+            return GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+        def com_method(obj, index, restype, *argtypes):
+            vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+        factory = ctypes.c_void_p()
+        iid = make_guid("770AAE78-F26F-4DBA-A829-253C83D1B387")
+        create_factory = ctypes.windll.dxgi.CreateDXGIFactory1
+        create_factory.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        if create_factory(ctypes.byref(iid), ctypes.byref(factory)) < 0:
+            return []
+
+        adapters: list[dict] = []
+        try:
+            for index in range(32):
+                adapter = ctypes.c_void_p()
+                result = com_method(
+                    factory, 12, ctypes.c_long, wintypes.UINT,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(factory, index, ctypes.byref(adapter))
+                if result < 0:
+                    break
+                try:
+                    desc = DXGIAdapterDesc1()
+                    if com_method(
+                        adapter, 10, ctypes.c_long, ctypes.POINTER(DXGIAdapterDesc1)
+                    )(adapter, ctypes.byref(desc)) >= 0:
+                        adapters.append({
+                            "name": desc.Description.strip(),
+                            "vendor_id": int(desc.VendorId),
+                            "memory_total_mb": int(desc.DedicatedVideoMemory // (1024 * 1024)),
+                            "shared_memory_total_mb": int(desc.SharedSystemMemory // (1024 * 1024)),
+                            "luid_high": int(desc.AdapterLuid.HighPart),
+                            "luid_low": int(desc.AdapterLuid.LowPart),
+                            "software": bool(desc.Flags & 2),
+                        })
+                finally:
+                    com_method(adapter, 2, wintypes.ULONG)(adapter)
+        finally:
+            com_method(factory, 2, wintypes.ULONG)(factory)
+        return adapters
+    except (AttributeError, OSError, TypeError, ValueError):
+        logger.debug("DXGI GPU enumeration failed", exc_info=True)
+        return []
+
+
+def _windows_gpu_metrics() -> dict | None:
+    """Collect real per-adapter Windows GPU utilization and memory use."""
+    global _windows_gpu_metrics_cache, _windows_dxgi_adapters_cache
+    if platform.system() != "Windows":
+        return None
+    with _windows_gpu_metrics_lock:
+        cached_at, cached = _windows_gpu_metrics_cache
+        if time.monotonic() - cached_at < 4.0:
+            return cached
+
+        env = load_env(INSTALL_DIR / ".env")
+        adapters_cached_at, all_adapters = _windows_dxgi_adapters_cache
+        if not all_adapters or time.monotonic() - adapters_cached_at >= 300.0:
+            all_adapters = _windows_dxgi_adapters()
+            _windows_dxgi_adapters_cache = (time.monotonic(), all_adapters)
+        adapters = _select_windows_gpu_adapters(
+            all_adapters, env.get("HOST_GPU_NAME", ""),
+        )
+        if not adapters:
+            _windows_gpu_metrics_cache = (time.monotonic(), None)
+            return None
+
+        prefixes = [
+            f"luid_0x{item['luid_high'] & 0xffffffff:08x}_0x{item['luid_low'] & 0xffffffff:08x}"
+            for item in adapters
+        ]
+        powershell_prefixes = ",".join(f"'{prefix}'" for prefix in prefixes)
+        script = rf"""
+$ErrorActionPreference = 'Stop'
+$prefixes = @({powershell_prefixes})
+$metrics = @()
+foreach ($prefix in $prefixes) {{
+  $engineTotals = @{{}}
+  Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine |
+    Where-Object {{ $_.Name -like "*$prefix*" }} |
+    ForEach-Object {{
+      if ($_.Name -match '_eng_([0-9]+)_engtype_(.+)$') {{
+        $key = "$($Matches[1])|$($Matches[2])"
+        $engineTotals[$key] = [double]($engineTotals[$key] + $_.UtilizationPercentage)
+      }}
+    }}
+  $adapterUtil = 0
+  if ($engineTotals.Count -gt 0) {{
+    $adapterUtil = [Math]::Min(100, ($engineTotals.Values | Measure-Object -Maximum).Maximum)
+  }}
+  $memoryRows = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory |
+    Where-Object {{ $_.Name -like "$prefix*" }})
+  $dedicated = ($memoryRows | Measure-Object -Property DedicatedUsage -Sum).Sum
+  $shared = ($memoryRows | Measure-Object -Property SharedUsage -Sum).Sum
+  $metrics += [pscustomobject]@{{
+    prefix = $prefix
+    utilization_percent = [int][Math]::Round($adapterUtil)
+    utilization_available = ($engineTotals.Count -gt 0)
+    dedicated_used_bytes = [int64]$(if ($null -ne $dedicated) {{ $dedicated }} else {{ 0 }})
+    shared_used_bytes = [int64]$(if ($null -ne $shared) {{ $shared }} else {{ 0 }})
+    memory_usage_available = ($memoryRows.Count -gt 0)
+  }}
+}}
+[pscustomobject]@{{ adapters = @($metrics) }} |
+  ConvertTo-Json -Compress
+"""
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=8,
+            )
+            if result.returncode != 0:
+                raise RuntimeError((result.stderr or result.stdout).strip())
+            counters = json.loads(result.stdout)
+            counter_rows = counters.get("adapters")
+            if not isinstance(counter_rows, list):
+                raise ValueError("GPU counter response did not contain an adapter list")
+            rows_by_prefix = {
+                str(row.get("prefix") or "").casefold(): row
+                for row in counter_rows if isinstance(row, dict)
+            }
+            try:
+                system_ram_gb = max(0, int(float(
+                    env.get("SYSTEM_RAM_GB") or env.get("HOST_RAM_GB") or 0
+                )))
+            except (TypeError, ValueError):
+                system_ram_gb = 0
+
+            gpu_rows = []
+            for index, (adapter, prefix) in enumerate(zip(adapters, prefixes)):
+                row = rows_by_prefix.get(prefix.casefold(), {})
+                dedicated_total_mb = max(0, int(adapter.get("memory_total_mb") or 0))
+                unified = (
+                    _is_windows_amd_integrated_gpu_name(adapter.get("name", ""))
+                    and dedicated_total_mb <= 4096
+                    and system_ram_gb >= 32
+                )
+                memory_type = "unified" if unified else "discrete"
+                total_mb = (
+                    int(system_ram_gb * 0.75 * 1024)
+                    if unified else dedicated_total_mb
+                )
+                dedicated_used = max(0, int(row.get("dedicated_used_bytes") or 0))
+                shared_used = max(0, int(row.get("shared_used_bytes") or 0))
+                used_bytes = dedicated_used + shared_used if unified else dedicated_used
+                used_mb = min(total_mb, used_bytes // (1024 * 1024))
+                gpu_rows.append({
+                    "index": index,
+                    "uuid": f"luid-{adapter['luid_high'] & 0xffffffff:08x}-{adapter['luid_low'] & 0xffffffff:08x}",
+                    "name": str(adapter["name"]),
+                    "memory_type": memory_type,
+                    "memory_total_mb": total_mb,
+                    "memory_used_mb": used_mb,
+                    "memory_usage_available": bool(row.get("memory_usage_available", False)),
+                    "utilization_percent": max(0, min(100, int(row.get("utilization_percent") or 0))),
+                    "utilization_available": bool(row.get("utilization_available", False)),
+                    "temperature_c": None,
+                    "temperature_available": False,
+                })
+
+            total_mb = sum(item["memory_total_mb"] for item in gpu_rows)
+            used_mb = sum(item["memory_used_mb"] for item in gpu_rows)
+            available_util = [
+                item["utilization_percent"] for item in gpu_rows
+                if item["utilization_available"]
+            ]
+            names = [item["name"] for item in gpu_rows]
+            display_name = f"{names[0]} \u00d7 {len(names)}" if len(set(names)) == 1 and len(names) > 1 else " + ".join(names)
+            payload = {
+                "schema_version": "ods.host-gpu-metrics.v1",
+                "name": display_name,
+                "gpu_count": len(gpu_rows),
+                "memory_type": "unified" if all(item["memory_type"] == "unified" for item in gpu_rows) else "discrete",
+                "memory_total_mb": total_mb,
+                "memory_used_mb": used_mb,
+                "memory_usage_available": all(item["memory_usage_available"] for item in gpu_rows),
+                "utilization_percent": round(sum(available_util) / len(available_util)) if available_util else 0,
+                "utilization_available": bool(available_util),
+                "temperature_c": None,
+                "temperature_available": False,
+                "source": "windows-dxgi-performance-counters",
+                "sampled_at": _iso_now(),
+                "gpus": gpu_rows,
+            }
+        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired,
+                ValueError, TypeError, RuntimeError):
+            logger.debug("Windows GPU performance counters unavailable", exc_info=True)
+            payload = None
+        _windows_gpu_metrics_cache = (time.monotonic(), payload)
+        return payload
+
+
+class _BackendHealthNoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _lemonade_backend_health(raw_health: dict) -> str | None:
+    """Lemonade can retain 'ok/loaded' after its llama-server child dies.
+
+    Probe only the exact selected llama.cpp backend on numeric loopback. Never
+    send the Lemonade API key, use an environment proxy, follow redirects or
+    generate tokens. Old releases without the backend projection keep their
+    compatibility behavior (None means unverified, not healthy).
+    """
+    loaded = raw_health.get("model_loaded")
+    rows = raw_health.get("all_models_loaded")
+    if not isinstance(loaded, str) or not isinstance(rows, list):
+        return None
+    matches = [row for row in rows if isinstance(row, dict)
+               and row.get("model_name") == loaded and row.get("recipe") == "llamacpp"]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        return "unavailable"
+    value = matches[0].get("backend_url")
+    try:
+        if not isinstance(value, str) or not value or any(char.isspace() or ord(char) < 32 for char in value):
+            return "unavailable"
+        parsed = urlparse(value)
+        if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
+                or parsed.username is not None or parsed.password is not None
+                or not parsed.port or parsed.query or parsed.fragment or parsed.params
+                or parsed.path not in {"", "/", "/v1", "/v1/"}):
+            return "unavailable"
+        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _BackendHealthNoRedirect())
+        request = urllib_request.Request(f"http://{parsed.netloc}/health")
+        with opener.open(request, timeout=2) as response:
+            raw = response.read(MAX_TELEMETRY_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_TELEMETRY_RESPONSE_BYTES:
+            return "unavailable"
+        health = json.loads(raw.decode("utf-8"))
+        return "ok" if isinstance(health, dict) and health.get("status") == "ok" else "unavailable"
+    except (OSError, ValueError, urllib_error.URLError):
+        return "unavailable"
+
+
+def _windows_llm_status() -> dict | None:
+    """Read host-native Lemonade health and optional stats over loopback."""
+    global _windows_llm_status_cache
+    if platform.system() != "Windows":
+        return None
+    with _windows_llm_status_lock:
+        cached_at, cached = _windows_llm_status_cache
+        if time.monotonic() - cached_at < 1.0:
+            return cached
+
+        env = load_env(INSTALL_DIR / ".env")
+        try:
+            port = int(env.get("AMD_INFERENCE_PORT") or "8080")
+        except ValueError:
+            port = 8080
+        if port < 1 or port > 65535:
+            port = 8080
+        base = f"http://127.0.0.1:{port}"
+        api_key = str(env.get("LEMONADE_API_KEY") or "").strip()
+
+        def fetch_json(name: str) -> dict:
+            last_error: Exception | None = None
+            # ODS currently ships the /api/v1 compatibility route; newer
+            # Lemonade releases document /v1. Accept both during upgrades.
+            for prefix in ("/api/v1", "/v1"):
+                path = f"{prefix}/{name}"
+                try:
+                    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                    request = urllib_request.Request(f"{base}{path}", headers=headers)
+                    with urllib_request.urlopen(request, timeout=4) as response:
+                        raw = response.read(MAX_TELEMETRY_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_TELEMETRY_RESPONSE_BYTES:
+                        raise ValueError(f"{path} exceeded the telemetry response limit")
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError(f"{path} returned non-object JSON")
+                    return payload
+                except (OSError, ValueError, json.JSONDecodeError, urllib_error.URLError) as exc:
+                    last_error = exc
+            raise OSError(f"Lemonade {name} endpoint is unavailable: {last_error}")
+
+        try:
+            raw_health = fetch_json("health")
+        except (OSError, ValueError, json.JSONDecodeError, urllib_error.URLError):
+            logger.debug("Windows host inference health unavailable", exc_info=True)
+            _windows_llm_status_cache = (time.monotonic(), None)
+            return None
+
+        stats = None
+        try:
+            raw_stats = fetch_json("stats")
+            stats = {
+                key: raw_stats.get(key)
+                for key in (
+                    "time_to_first_token", "tokens_per_second", "input_tokens",
+                    "output_tokens", "prompt_tokens",
+                )
+            }
+        except (OSError, ValueError, json.JSONDecodeError, urllib_error.URLError):
+            logger.debug("Windows host inference stats unavailable", exc_info=True)
+        model_loaded = raw_health.get("model_loaded")
+        if isinstance(model_loaded, str):
+            # Runtime releases may expose an absolute checkpoint path here.
+            # The dashboard needs an identity, never the host directory layout.
+            model_loaded = re.split(r"[\\/]", model_loaded.strip())[-1] or None
+        elif model_loaded is not None:
+            model_loaded = None
+        health = {
+            "status": raw_health.get("status"),
+            "version": raw_health.get("version"),
+            "model_loaded": model_loaded,
+        }
+        backend_health = _lemonade_backend_health(raw_health)
+        if backend_health is not None:
+            health["backend_status"] = backend_health
+            if backend_health != "ok":
+                health["status"] = "error"
+                stats = None  # Do not present cached throughput as live output.
+        payload = {
+            "schema_version": "ods.host-llm-status.v1",
+            "health": health,
+            "stats": stats,
+            "source": "windows-loopback",
+            "sampled_at": _iso_now(),
+        }
+        _windows_llm_status_cache = (time.monotonic(), payload)
+        return payload
+
+
+def _docker_service_health_snapshot() -> dict:
+    """Return a cached, read-only Docker lifecycle and healthcheck snapshot."""
+    global _service_health_cache
+    with _service_health_lock:
+        cached_at, cached = _service_health_cache
+        if cached is not None and time.monotonic() - cached_at < 3.0:
+            return cached
+
+        names_result = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if names_result.returncode != 0:
+            raise RuntimeError((names_result.stderr or names_result.stdout).strip())
+        names = [
+            name.strip() for name in names_result.stdout.splitlines()
+            if name.strip().startswith("ods-")
+        ]
+        containers: list[dict] = []
+        if names:
+            inspect_result = subprocess.run(
+                ["docker", "inspect", *names], capture_output=True, text=True, timeout=12,
+            )
+            if inspect_result.returncode != 0:
+                raise RuntimeError((inspect_result.stderr or inspect_result.stdout).strip())
+            inspected = json.loads(inspect_result.stdout)
+            if not isinstance(inspected, list):
+                raise ValueError("docker inspect returned non-list JSON")
+            for item in inspected:
+                if not isinstance(item, dict):
+                    continue
+                state = item.get("State") if isinstance(item.get("State"), dict) else {}
+                health = state.get("Health") if isinstance(state.get("Health"), dict) else {}
+                labels = (item.get("Config") or {}).get("Labels") or {}
+                service_id = labels.get("com.docker.compose.service")
+                container_name = str(item.get("Name") or "").lstrip("/")
+                if not service_id and container_name.startswith("ods-"):
+                    service_id = container_name.removeprefix("ods-")
+                containers.append({
+                    "service_id": str(service_id or ""),
+                    "container_name": container_name,
+                    "state": str(state.get("Status") or "unknown"),
+                    "health": str(health.get("Status") or "none"),
+                })
+        payload = {
+            "schema_version": "ods.host-service-health.v1",
+            "containers": containers,
+            "sampled_at": _iso_now(),
+        }
+        _service_health_cache = (time.monotonic(), payload)
+        return payload
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -637,7 +5676,20 @@ def _write_progress(service_id: str, status: str, phase_label: str = "",
     tmp_file.write_text(json.dumps(data), encoding="utf-8")
     # os.replace (not os.rename) — Windows os.rename raises FileExistsError
     # when the destination exists; os.replace always overwrites atomically.
-    os.replace(str(tmp_file), str(progress_file))
+    last_error: PermissionError | None = None
+    for attempt in range(6):
+        try:
+            os.replace(str(tmp_file), str(progress_file))
+            return
+        except PermissionError as exc:
+            last_error = exc
+            if attempt == 5:
+                break
+            # Windows can briefly hold the bind-mounted progress file open
+            # while dashboard-api polls it; retry without changing install state.
+            time.sleep(0.05 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
 
 
 def _model_file_ready(path: Path) -> bool:
@@ -653,12 +5705,39 @@ def _local_model_name_from_gguf(gguf_file: str) -> str:
     return name or "local-gguf"
 
 
+def _valid_local_model_name(value: object) -> bool:
+    """Return true for identities safe in .env and models.ini sections."""
+    return bool(
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)
+    )
+
+
+def _valid_pixel_model_name(value: object) -> bool:
+    """Return true for a bounded provider model identity safe in Pixel JSON."""
+    return bool(
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+:/ @(),=-]{0,255}", value)
+    )
+
+
+def _valid_gguf_filename(value: object) -> bool:
+    """Return true for a single safe GGUF filename."""
+    return bool(
+        isinstance(value, str)
+        and value
+        and value.casefold().endswith(".gguf")
+        and Path(value).name == value
+        and not any(character in value for character in "\r\n\x00")
+    )
+
+
 def _local_gguf_filename_from_id(model_id: str) -> str | None:
     """Map a Dashboard/local model id to a safe GGUF filename candidate."""
     token = str(model_id or "").strip()
     if token.lower().startswith("extra."):
         token = token[6:]
-    if not token or any(sep in token for sep in ("/", "\\", "\x00")):
+    if not token or any(sep in token for sep in ("/", "\\", "\r", "\n", "\x00")):
         return None
     filename = token if token.lower().endswith(".gguf") else f"{token}.gguf"
     if filename.lower().endswith(".part") or Path(filename).name != filename:
@@ -680,6 +5759,8 @@ def _resolve_local_gguf_filename(model_id: str, models_dir: Path) -> str | None:
     candidate_stem = Path(candidate).stem.lower()
     exact_matches: list[Path] = []
     stem_matches: list[Path] = []
+    logical_matches: list[Path] = []
+    candidate_logical = _local_model_name_from_gguf(candidate).lower()
     try:
         for path in models_dir.iterdir():
             if not path.is_file() or not path.name.lower().endswith(".gguf"):
@@ -688,10 +5769,12 @@ def _resolve_local_gguf_filename(model_id: str, models_dir: Path) -> str | None:
                 exact_matches.append(path)
             elif path.stem.lower() == candidate_stem:
                 stem_matches.append(path)
+            elif _local_model_name_from_gguf(path.name).lower() == candidate_logical:
+                logical_matches.append(path)
     except OSError:
         return None
 
-    matches = exact_matches or stem_matches
+    matches = exact_matches or stem_matches or logical_matches
     if len(matches) == 1:
         return matches[0].name
     if len(matches) > 1:
@@ -763,6 +5846,10 @@ def _run_post_install_hook(service_id: str, ext_dir: Path) -> tuple[bool, str]:
         "GPU_BACKEND": GPU_BACKEND,
         "HOOK_NAME": "post_install",
     }
+    for runtime_key in ("DOCKER_HOST", "XDG_RUNTIME_DIR"):
+        runtime_value = os.environ.get(runtime_key, "")
+        if runtime_value:
+            hook_env[runtime_key] = runtime_value
     bash = _find_usable_bash()
     if not bash:
         msg = "post_install hook requires a usable Bash runtime. Install Git Bash or run ODS through WSL/Linux."
@@ -892,13 +5979,18 @@ def _start_enable_retry(handler, service_id: str, lock: threading.Lock) -> None:
         raise
 
 
-def json_response(handler, code: int, body: dict):
+def json_response(handler, code: int, body: dict, *, no_store=False):
     payload = json.dumps(body).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(payload)))
+    if no_store:
+        handler.send_header("Cache-Control", "no-store")
+    if getattr(handler, "close_connection", False):
+        handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(payload)
+    handler.wfile.flush()
 
 
 def _split_nmcli_terse(line: str) -> list[str]:
@@ -960,7 +6052,9 @@ def check_auth(handler) -> bool:
     if not auth.startswith("Bearer "):
         json_response(handler, 401, {"error": "Authorization header required"})
         return False
-    if not secrets.compare_digest(auth[7:], AGENT_API_KEY):
+    # Compared as UTF-8 bytes: compare_digest raises TypeError on non-ASCII
+    # str, which would turn an unauthenticated request into a 500 not a 403.
+    if not secrets.compare_digest(auth[7:].encode("utf-8"), AGENT_API_KEY.encode("utf-8")):
         json_response(handler, 403, {"error": "Invalid API key"})
         return False
     return True
@@ -976,10 +6070,27 @@ def read_json_body(handler) -> dict | None:
         json_response(handler, 400, {"error": "Request body required"})
         return None
     try:
-        return json.loads(handler.rfile.read(min(length, MAX_BODY)))
+        data = json.loads(handler.rfile.read(min(length, MAX_BODY)))
     except (json.JSONDecodeError, UnicodeDecodeError):
         json_response(handler, 400, {"error": "Invalid JSON"})
         return None
+    if not isinstance(data, dict):
+        json_response(handler, 400, {"error": "JSON body must be an object"})
+        return None
+    return data
+
+
+def discard_request_body(handler) -> None:
+    try:
+        length = int(handler.headers.get("Content-Length", 0))
+    except (ValueError, TypeError):
+        return
+    remaining = max(0, length)
+    while remaining:
+        chunk = handler.rfile.read(min(remaining, MAX_BODY))
+        if not chunk:
+            break
+        remaining -= len(chunk)
 
 
 def read_optional_json_body(handler) -> dict | None:
@@ -1324,6 +6435,10 @@ def _run_update_script(action: str, *args: str, timeout: int | None) -> subproce
 
 
 class AgentHandler(BaseHTTPRequestHandler):
+    # Dashboard API keeps a small connection pool to avoid exhausting macOS
+    # ephemeral ports when requests traverse the private Colima TCP bridge.
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         logger.info(fmt, *args)
 
@@ -1332,6 +6447,12 @@ class AgentHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/health":
             json_response(self, 200, {"status": "ok", "version": VERSION})
+        elif path == "/v1/gpu/metrics":
+            self._handle_gpu_metrics()
+        elif path == "/v1/llm/status":
+            self._handle_llm_status()
+        elif path == "/v1/service/health":
+            self._handle_service_health()
         elif path == "/v1/service/stats":
             self._handle_service_stats()
         elif path == "/v1/model/list":
@@ -1348,10 +6469,188 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._handle_ap_mode_status()
         elif path == "/v1/update/status":
             self._handle_update_status()
+        elif path == "/v1/remote-provider/ssh-supervisor":
+            self._handle_remote_provider_ssh_supervisor_status()
+        elif path == "/v1/pixel/ops-status":
+            self._handle_pixel_ops_status(parse_qs(parsed.query, keep_blank_values=True))
+        elif path == "/v1/pixel/providers":
+            self._handle_pixel_providers(save=False)
+        elif path == "/v1/pixel/providers/runtime" and not parsed.query:
+            self._handle_pixel_providers_runtime(change=False)
+        elif path == "/v1/pixel/providers/health" and not parsed.query:
+            self._handle_pixel_provider_health()
+        elif path == "/v1/pixel/settings" and not parsed.query:
+            self._handle_pixel_settings(save=False)
+        elif path == "/v1/pixel/identity" and not parsed.query:
+            self._handle_portal_identity(save=False)
+        elif path == "/v1/pixel/settings/runtime" and not parsed.query:
+            self._handle_pixel_settings_runtime(change=False)
+        elif path == "/v1/pixel/advice-runtime":
+            self._handle_pixel_advice_runtime()
+        elif path == "/v1/pixel/inference-sharing":
+            self._handle_pixel_sharing()
+        elif path == "/v1/pixel/access-mode" and not parsed.query:
+            self._handle_pixel_access_mode(False)
         elif path == "/v1/host/port":
             self._handle_host_port_status(parse_qs(parsed.query))
+        elif path == "/v1/setup/state":
+            self._handle_setup_state()
         else:
             json_response(self, 404, {"error": "Not found"})
+
+    def _handle_pixel_access_mode(self, change: bool):
+        if not check_auth(self):
+            return
+        from pixel_access_client import request_access
+        if not change:
+            if platform.system() != "Linux":
+                json_response(self, 200, {"available": False, "surface": platform.system().lower(),
+                    "configured_mode": "unknown", "effective_mode": "unknown", "runtime_verified": False,
+                    "revision": None, "busy": False, "pending": False, "scope": "owner-host",
+                    "reason": "macos-launchd-adapter-missing" if platform.system() == "Darwin" else "native-windows-adapter-missing"})
+                return
+            try:
+                status, body = request_access("status")
+                json_response(self, status, body)
+            except Exception:
+                json_response(self, 503, {"error": "access-service-unavailable"})
+            return
+        body = read_json_body(self)
+        if body is None:
+            return
+        acquired, _active = _begin_model_lifecycle("pixel_access_mode")
+        if not acquired:
+            json_response(self, 409, {"error": "model-lifecycle-busy"})
+            return
+        try:
+            status, response = request_access("change", body)
+            json_response(self, status, response)
+        except Exception:
+            json_response(self, 503, {"error": "access-transition-unavailable"})
+        finally:
+            _end_model_lifecycle("pixel_access_mode")
+
+    def _handle_pixel_ops_status(self, query: dict[str, list[str]]):
+        """Return one exact, nonsecret Operations result projection.
+
+        The root-installed lifecycle manager reads Pixel's deliberately
+        protected result directory. The host agent can request only one
+        validated job/hash pair over its authenticated local socket; it never
+        receives plans, credentials, arbitrary file access, or mutation
+        authority.
+        """
+        if not check_auth(self):
+            return
+        if set(query) != {"job_id", "plan_hash"} or any(
+            len(query[key]) != 1 for key in ("job_id", "plan_hash")
+        ):
+            json_response(self, 400, {"error": "exact job_id and plan_hash are required"})
+            return
+        job_id = query["job_id"][0]
+        plan_hash = query["plan_hash"][0]
+        if (
+            PIXEL_OPS_JOB_ID_RE.fullmatch(job_id) is None
+            or PIXEL_OPS_PLAN_HASH_RE.fullmatch(plan_hash) is None
+        ):
+            json_response(self, 400, {"error": "invalid Pixel Operations receipt"})
+            return
+        if platform.system() != "Linux":
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+
+        approval_script = INSTALL_DIR / "bin" / "ods-pixel-approve"
+        try:
+            helper_info = PIXEL_OPS_STATUS_HELPER.lstat()
+            approval_info = approval_script.lstat()
+        except OSError:
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+        if (
+            not stat_mod.S_ISREG(helper_info.st_mode)
+            or stat_mod.S_ISLNK(helper_info.st_mode)
+            or helper_info.st_nlink != 1
+            or helper_info.st_uid != 0
+            or helper_info.st_mode & 0o022
+            or not helper_info.st_mode & 0o111
+            or helper_info.st_size > 2 * 1024 * 1024
+            or not stat_mod.S_ISREG(approval_info.st_mode)
+            or stat_mod.S_ISLNK(approval_info.st_mode)
+            or approval_info.st_nlink != 1
+            or approval_info.st_uid != os.getuid()
+            or approval_info.st_mode & 0o022
+            or not approval_info.st_mode & 0o111
+            or approval_info.st_size > 256 * 1024
+        ):
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+
+        try:
+            result = subprocess.run(
+                [
+                    "/usr/bin/python3",
+                    str(PIXEL_OPS_STATUS_HELPER),
+                    "status",
+                    PIXEL_OPS_STATUS_SOCKET,
+                    job_id,
+                    plan_hash,
+                ],
+                cwd="/",
+                env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+        if result.returncode != 0 or not 1 <= len(result.stdout) <= 64 * 1024:
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+        try:
+            value = json.loads(result.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+        expected = {
+            "schemaVersion",
+            "kind",
+            "jobId",
+            "planHash",
+            "status",
+            "riskTier",
+            "approvalRequired",
+            "updatedAt",
+        }
+        if (
+            not isinstance(value, dict)
+            or set(value) != expected
+            or value.get("schemaVersion") != 1
+            or value.get("kind") != PIXEL_OPS_STATUS_KIND
+            or value.get("jobId") != job_id
+            or value.get("planHash") != plan_hash
+        ):
+            json_response(self, 503, {"error": "Pixel Operations status is unavailable"})
+            return
+        command = None
+        if value.get("status") == "awaiting-approval" and value.get("approvalRequired") is True:
+            command = " ".join(
+                (
+                    shlex.quote(str(approval_script)),
+                    job_id,
+                    plan_hash,
+                    "--confirm",
+                )
+            )
+        json_response(self, 200, {**value, "approvalCommand": command})
+
+    def _handle_setup_state(self):
+        if not check_auth(self):
+            return
+        try:
+            json_response(self, 200, _setup_state_payload())
+        except (OSError, RuntimeError) as exc:
+            logger.exception("Could not read setup state")
+            json_response(self, 500, {"error": f"Could not read setup state: {exc}"})
 
     def _handle_host_port_status(self, query: dict[str, list[str]]):
         """Return whether a host-local TCP port is reachable.
@@ -1633,8 +6932,49 @@ class AgentHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             json_response(self, 500, {"error": f"Failed to fetch stats: {exc}"})
 
+    def _handle_service_health(self):
+        """Return Docker's lifecycle and container-health snapshot."""
+        if not check_auth(self):
+            return
+        try:
+            json_response(self, 200, _docker_service_health_snapshot())
+        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired,
+                ValueError, TypeError, RuntimeError) as exc:
+            json_response(self, 503, {"error": f"Docker health snapshot failed: {exc}"})
+
+    def _handle_llm_status(self):
+        """Bridge Windows host-native inference without Docker DNS/NAT."""
+        if not check_auth(self):
+            return
+        status = _windows_llm_status()
+        if status is None:
+            if platform.system() != "Windows":
+                json_response(self, 501, {"error": "Host inference telemetry is unsupported on this platform"})
+            else:
+                json_response(self, 503, {"error": "Host inference telemetry is unavailable"})
+            return
+        json_response(self, 200, status)
+
+    def _handle_gpu_metrics(self):
+        """Return host GPU counters that Docker Desktop cannot expose."""
+        if not check_auth(self):
+            return
+        metrics = _windows_gpu_metrics()
+        if metrics is None:
+            json_response(self, 503, {"error": "Host GPU telemetry is unavailable"})
+            return
+        json_response(self, 200, metrics)
+
     def do_POST(self):
-        if self.path in ("/v1/extension/start", "/v1/extension/stop"):
+        # Several legacy endpoints intentionally ignore an optional body, and
+        # rejected requests may return before consuming one. Close POST
+        # connections after their framed response so unread bytes can never be
+        # parsed as the next request on an HTTP/1.1 keep-alive connection. GET
+        # polling remains reusable, which is where connection churn matters.
+        self.close_connection = True
+        if self.path == "/v1/pixel/access-mode":
+            self._handle_pixel_access_mode(True)
+        elif self.path in ("/v1/extension/start", "/v1/extension/stop"):
             action = "start" if self.path.endswith("/start") else "stop"
             self._handle_extension(action)
         elif self.path == "/v1/core/recreate":
@@ -1663,12 +7003,46 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._handle_model_download_cancel()
         elif self.path == "/v1/model/activate":
             self._handle_model_activate()
+        elif self.path == "/v1/remote-provider/plan":
+            self._handle_remote_provider_plan()
+        elif self.path == "/v1/remote-provider/apply":
+            self._handle_remote_provider_apply()
+        elif self.path == "/v1/remote-provider/proof":
+            self._handle_remote_provider_proof()
+        elif self.path == "/v1/pixel/providers/save":
+            self._handle_pixel_providers(save=True)
+        elif self.path == "/v1/pixel/providers/connection-probe":
+            self._handle_pixel_connection_probe()
+        elif self.path == "/v1/pixel/providers/runtime":
+            self._handle_pixel_providers_runtime(change=True)
+        elif self.path == "/v1/pixel/settings/save":
+            self._handle_pixel_settings(save=True)
+        elif self.path == "/v1/pixel/identity/save":
+            self._handle_portal_identity(save=True)
+        elif self.path == "/v1/pixel/settings/runtime":
+            self._handle_pixel_settings_runtime(change=True)
+        elif self.path in {"/v1/pixel/advice/start", "/v1/pixel/advice/status", "/v1/pixel/advice/cancel"}:
+            self._handle_pixel_advice(self.path.rsplit('/', 1)[1])
+        elif self.path in {"/v1/pixel/handoff/list", "/v1/pixel/handoff/status", "/v1/pixel/handoff/decide"}:
+            self._handle_pixel_handoff(self.path.rsplit('/', 1)[1])
+        elif self.path in {"/v1/pixel/provider-scopes/status", "/v1/pixel/provider-scopes/begin", "/v1/pixel/provider-scopes/end", "/v1/pixel/provider-scopes/select", "/v1/pixel/provider-scopes/return"}:
+            self._handle_pixel_scopes(self.path.rsplit('/', 1)[1])
+        elif self.path in {"/v1/pixel/advice-runtime/prepare", "/v1/pixel/advice-runtime/status", "/v1/pixel/advice-runtime/cancel"}:
+            self._handle_pixel_advice_runtime(self.path.rsplit('/', 1)[1])
+        elif self.path in {"/v1/pixel/inference-sharing/issue", "/v1/pixel/inference-sharing/enable", "/v1/pixel/inference-sharing/revoke", "/v1/pixel/inference-sharing/start", "/v1/pixel/inference-sharing/stop"}:
+            self._handle_pixel_sharing(self.path.rsplit('/', 1)[1])
+        elif self.path == "/v1/runtime/lemonade/ensure":
+            self._handle_windows_lemonade_runtime_ensure()
         elif self.path == "/v1/model/delete":
             self._handle_model_delete()
         elif self.path == "/v1/compose/invalidate-cache":
             self._handle_invalidate_compose_cache()
         elif self.path == "/v1/env/update":
             self._handle_env_update()
+        elif self.path == "/v1/setup/persona":
+            self._handle_setup_persona()
+        elif self.path == "/v1/setup/complete":
+            self._handle_setup_complete()
         elif self.path in ("/v1/update/check", "/v1/update/backup", "/v1/update/start"):
             self._handle_update_action()
         elif self.path == "/v1/network/wifi-connect":
@@ -1677,6 +7051,643 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._handle_network_wifi_forget()
         else:
             json_response(self, 404, {"error": "Not found"})
+
+    def _handle_pixel_sharing(self, action=None):
+        if not check_auth(self):
+            return
+        from pixel_provider.sharing_host_api import get_sharing, change_sharing
+        from pixel_provider.store import MAX_BYTES, StoreError, decode_document
+        try:
+            body = None
+            if action is not None:
+                lengths = self.headers.get_all('Content-Length', [])
+                if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,9}', lengths[0])
+                        or self.headers.get('Transfer-Encoding') is not None):
+                    raise StoreError('invalid-request')
+                length = int(lengths[0])
+                if length > MAX_BYTES:
+                    json_response(self, 413, {'error': 'Sharing request exceeds size limit'}, no_store=True)
+                    return
+                if length == 0:
+                    raise StoreError('invalid-request')
+                old_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally:
+                    self.connection.settimeout(old_timeout)
+                if len(raw) != length:
+                    raise StoreError('malformed-json')
+                body = decode_document(raw)
+            route = _pixel_share_active_route()
+            if action in {'start', 'stop'}:
+                result = _start_pixel_sharing_change(action, body, route)
+            elif action == 'enable':
+                lock = _service_locks['pixel-inference']
+                if not lock.acquire(blocking=False):
+                    raise StoreError('operation-in-progress')
+                try:
+                    result = change_sharing(DATA_DIR, action, body, route)
+                finally:
+                    lock.release()
+                result['runtime'], result['transport']['port'] = _pixel_sharing_runtime()
+            else:
+                result = (get_sharing(DATA_DIR, route) if action is None else
+                          change_sharing(DATA_DIR, action, body, route))
+                result['runtime'], result['transport']['port'] = _pixel_sharing_runtime()
+        except StoreError as exc:
+            status = 409 if exc.code in {'stale-revision', 'active-route-changed', 'operation-in-progress'} else 503
+            if action is not None and exc.code in {'invalid-request', 'invalid-config', 'malformed-json', 'no-active-device'}:
+                status = 400
+            json_response(self, status, {'error': 'Sharing request failed', 'code': exc.code}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, RecursionError):
+            json_response(self, 503, {'error': 'Sharing is unavailable'}, no_store=True)
+            return
+        json_response(self, 202 if action in {'start', 'stop'} else 200, result, no_store=True)
+
+    def _handle_pixel_advice_runtime(self, action=None):
+        """Owner-confirmed optional private setup, never an arbitrary command."""
+        if not check_auth(self):
+            return
+        from pixel_provider.store import StoreError, decode_document
+        from pixel_provider.advice_setup import get_setup_manager, readiness
+        try:
+            if action is None:
+                result = readiness(Path(DATA_DIR) / 'pixel-providers')
+            else:
+                lengths = self.headers.get_all('Content-Length', [])
+                if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,5}', lengths[0])
+                        or self.headers.get('Transfer-Encoding') is not None or not 0 < int(lengths[0]) <= 8192):
+                    raise StoreError('invalid-setup-request')
+                previous = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(int(lengths[0]))
+                finally:
+                    self.connection.settimeout(previous)
+                if len(raw) != int(lengths[0]):
+                    raise StoreError('invalid-setup-request')
+                body = decode_document(raw)
+                manager = get_setup_manager(DATA_DIR)
+                if action == 'prepare':
+                    result = manager.start(body)
+                else:
+                    if not isinstance(body, dict) or set(body) != {'jobId'}:
+                        raise StoreError('invalid-setup-request')
+                    result = getattr(manager, action)(body['jobId'])
+            json_response(self, 202 if action == 'prepare' else 200, result, no_store=True)
+        except StoreError as exc:
+            status = 409 if exc.code in {'stale-revision', 'setup-request-conflict', 'setup-busy'} else 400
+            json_response(self, status, {'error': 'Advisory setup unavailable', 'code': exc.code}, no_store=True)
+        except (OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {'error': 'Advisory setup unavailable'}, no_store=True)
+
+    def _handle_pixel_scopes(self, action):
+        """Owner preferences only; no public model/session/privilege activation."""
+        if not check_auth(self):
+            return
+        from pixel_provider.store import StoreError, decode_document
+        try:
+            from pixel_provider.scopes import handle
+            lengths = self.headers.get_all('Content-Length', [])
+            if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,9}', lengths[0])
+                    or self.headers.get('Transfer-Encoding') is not None):
+                raise StoreError('invalid-scope-request')
+            length = int(lengths[0])
+            if not 0 < length <= 4096:
+                json_response(self, 413 if length > 4096 else 400, {'error': 'Invalid scope request size'}, no_store=True)
+                return
+            previous = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(10)
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(previous)
+            if len(raw) != length:
+                raise StoreError('invalid-scope-request')
+            result = handle(DATA_DIR, action, decode_document(raw))
+            json_response(self, 200, result, no_store=True)
+        except StoreError as exc:
+            conflicts = {'stale-revision', 'stale-provider-revision', 'scope-task-mismatch',
+                         'scope-task-already-active', 'scope-task-replayed', 'write-durability-unknown'}
+            json_response(self, 409 if exc.code in conflicts else 400,
+                          {'error': 'Provider preference unavailable; reload before retrying', 'code': exc.code}, no_store=True)
+        except (ImportError, OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {'error': 'Provider preference unavailable'}, no_store=True)
+
+    def _handle_pixel_handoff(self, action):
+        """Owner-only decisions; checkpoint publication is a private worker pipe."""
+        if not check_auth(self):
+            return
+        from pixel_provider.store import StoreError, decode_document
+        try:
+            from pixel_provider.handoff_approvals import get_manager
+            lengths = self.headers.get_all('Content-Length', [])
+            if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,9}', lengths[0])
+                    or self.headers.get('Transfer-Encoding') is not None):
+                raise StoreError('invalid-handoff-request')
+            length = int(lengths[0])
+            if not 0 < length <= 4096:
+                json_response(self, 413 if length > 4096 else 400, {'error': 'Invalid handoff request size'}, no_store=True)
+                return
+            previous = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(10)
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(previous)
+            if len(raw) != length:
+                raise StoreError('invalid-handoff-request')
+            body = decode_document(raw)
+            manager = get_manager(DATA_DIR)
+            if action == 'list':
+                if type(body) is not dict or body:
+                    raise StoreError('invalid-handoff-request')
+                result = manager.pending()
+            elif action == 'status':
+                if type(body) is not dict or set(body) != {'runId'}:
+                    raise StoreError('invalid-handoff-request')
+                result = manager.status(body['runId'], checkpoint=True)
+            else:
+                result = manager.decide(body)
+            json_response(self, 200, result, no_store=True)
+        except StoreError as exc:
+            status = 409 if exc.code in {'handoff-decision-conflict', 'handoff-no-longer-pending'} else 400
+            json_response(self, status, {'error': 'Handoff request failed', 'code': exc.code}, no_store=True)
+        except (ImportError, OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {'error': 'Handoff service unavailable'}, no_store=True)
+
+    def _handle_pixel_advice(self, action):
+        """Explicit owner-reviewed inference job, not an agent/tool endpoint."""
+        if not check_auth(self):
+            return
+        from pixel_provider.store import MAX_BYTES, StoreError, decode_document
+        try:
+            from pixel_provider.advice_jobs import get_manager
+            lengths = self.headers.get_all('Content-Length', [])
+            if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,9}', lengths[0])
+                    or self.headers.get('Transfer-Encoding') is not None):
+                raise StoreError('invalid-advice-request')
+            length = int(lengths[0])
+            if not 0 < length <= MAX_BYTES:
+                raise StoreError('invalid-advice-request')
+            previous = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(10)
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(previous)
+            if len(raw) != length:
+                raise StoreError('invalid-advice-request')
+            body = decode_document(raw)
+            manager = get_manager(DATA_DIR)
+            if action == 'start':
+                result = manager.start(body)
+            else:
+                if not isinstance(body, dict) or set(body) != {'jobId'}:
+                    raise StoreError('invalid-advice-request')
+                result = getattr(manager, action)(body['jobId'])
+            json_response(self, 202 if action == 'start' else 200, result, no_store=True)
+        except StoreError as exc:
+            status = 409 if exc.code in {'stale-revision', 'advice-request-conflict', 'advice-busy', 'advisor-not-selected'} else 400
+            json_response(self, status, {'error': 'Advisory request failed', 'code': exc.code}, no_store=True)
+        except (ImportError, OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {'error': 'Advisory service unavailable'}, no_store=True)
+
+    def _handle_pixel_provider_health(self):
+        if not check_auth(self):
+            return
+        try:
+            from pixel_provider.health import health_status
+            result = health_status(DATA_DIR)
+        except (ImportError, OSError, ValueError):
+            result = {"status": "unavailable"}
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_pixel_providers_runtime(self, *, change):
+        """Fixed owner-confirmed provider control; root alone selects targets."""
+        if not check_auth(self): return
+        try:
+            from pixel_provider.host_api import runtime_status, runtime_change
+            from pixel_provider.public import normalize_change
+            from pixel_provider.store import StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Provider runtime is unavailable"}, no_store=True)
+            return
+        acquired = False
+        try:
+            if change:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise StoreError("invalid-request")
+                length = int(lengths[0])
+                if length > 2048:
+                    json_response(self, 413, {"error": "Provider runtime request exceeds size limit"}, no_store=True)
+                    return
+                if length == 0: raise StoreError("invalid-request")
+                before = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally: self.connection.settimeout(before)
+                if len(raw) != length: raise StoreError("malformed-json")
+                try: body = normalize_change(decode_document(raw))
+                except ValueError: raise StoreError("invalid-request") from None
+                acquired, _active = _begin_model_lifecycle("pixel_providers")
+                if not acquired: raise StoreError("model-lifecycle-busy")
+                result = runtime_change(DATA_DIR, body)
+            else:
+                result = runtime_status(DATA_DIR)
+        except StoreError as error:
+            status = 400 if error.code in ("invalid-request", "malformed-json") else 409
+            if error.code in ("provider-transition-unavailable", "provider-transition-uncertain"):
+                status = 503
+            json_response(self, status, {"error": "Provider runtime request failed; inspect before retrying",
+                                        "code": error.code}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {"error": "Provider runtime result is unavailable; inspect before retrying"}, no_store=True)
+            return
+        finally:
+            if acquired: _end_model_lifecycle("pixel_providers")
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_pixel_settings_runtime(self, *, change):
+        """Owner-only runtime inspection or fixed Apply/recovery; no paths in HTTP."""
+        if not check_auth(self): return
+        try:
+            from pixel_settings.host_api import runtime_status, runtime_change
+            from pixel_settings.public import normalize_change
+            from pixel_provider.store import StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Pixel settings runtime is unavailable"}, no_store=True)
+            return
+        acquired = False
+        try:
+            if change:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise StoreError("invalid-request")
+                length = int(lengths[0])
+                if length > 2048:
+                    json_response(self, 413, {"error": "Settings runtime request exceeds size limit"}, no_store=True)
+                    return
+                if length == 0: raise StoreError("invalid-request")
+                before = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally: self.connection.settimeout(before)
+                if len(raw) != length: raise StoreError("malformed-json")
+                try: body = normalize_change(decode_document(raw))
+                except ValueError: raise StoreError("invalid-request") from None
+                acquired, _active = _begin_model_lifecycle("pixel_settings")
+                if not acquired: raise StoreError("model-lifecycle-busy")
+                result = runtime_change(DATA_DIR, body)
+            else:
+                result = runtime_status(DATA_DIR)
+        except StoreError as error:
+            status = 400 if error.code in ("invalid-request", "malformed-json") else 409
+            json_response(self, status, {"error": "Pixel settings runtime request failed", "code": error.code}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, KeyError):
+            json_response(self, 503, {"error": "Pixel settings runtime result is unavailable; inspect before retrying"}, no_store=True)
+            return
+        finally:
+            if acquired: _end_model_lifecycle("pixel_settings")
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_pixel_settings(self, *, save):
+        """Owner preferences persistence, not runtime activation or privilege change."""
+        if not check_auth(self):
+            return
+        try:
+            from pixel_settings.host_api import get_settings, save_settings
+            from pixel_provider.store import MAX_BYTES, StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Pixel settings are unavailable"}, no_store=True)
+            return
+        try:
+            if save:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    json_response(self, 400, {"error": "Invalid settings request framing"}, no_store=True)
+                    return
+                length = int(lengths[0])
+                if length > MAX_BYTES:
+                    json_response(self, 413, {"error": "Settings request exceeds size limit"}, no_store=True)
+                    return
+                if length == 0:
+                    json_response(self, 400, {"error": "Settings request is required"}, no_store=True)
+                    return
+                old_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally:
+                    self.connection.settimeout(old_timeout)
+                if len(raw) != length:
+                    raise StoreError("malformed-json")
+                result = save_settings(DATA_DIR, decode_document(raw))
+            else:
+                result = get_settings(DATA_DIR)
+        except StoreError as exc:
+            status = 409 if exc.code == "stale-revision" else 503
+            if save and exc.code in {"invalid-request", "invalid-config", "malformed-json"}:
+                status = 400
+            json_response(self, status, {"error": "Pixel settings request failed", "code": exc.code}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, RecursionError):
+            json_response(self, 503, {"error": "Pixel settings are unavailable"}, no_store=True)
+            return
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_portal_identity(self, *, save):
+        """Owner display name only; never changes model or system identity."""
+        if not check_auth(self):
+            return
+        try:
+            from portal_identity import get_identity, save_identity
+            from pixel_provider.store import StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Assistant identity is unavailable"}, no_store=True)
+            return
+        try:
+            if save:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise StoreError("invalid-request")
+                length = int(lengths[0])
+                if length > 2048:
+                    json_response(self, 413, {"error": "Assistant identity request is too large"}, no_store=True)
+                    return
+                if length == 0:
+                    raise StoreError("invalid-request")
+                old_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally:
+                    self.connection.settimeout(old_timeout)
+                if len(raw) != length:
+                    raise StoreError("invalid-request")
+                try:
+                    body = decode_document(raw)
+                except StoreError:
+                    raise StoreError("invalid-request") from None
+                result = save_identity(DATA_DIR, body)
+            else:
+                result = get_identity(DATA_DIR)
+        except StoreError as error:
+            status = 409 if error.code == "stale-revision" else 503
+            if save and error.code == "invalid-request":
+                status = 400
+            json_response(self, status, {"error": "Assistant identity request failed"}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, RecursionError):
+            json_response(self, 503, {"error": "Assistant identity is unavailable"}, no_store=True)
+            return
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_pixel_connection_probe(self):
+        """Owner-confirmed metadata GET only; credentials never enter logs/state."""
+        if not check_auth(self):
+            return
+        try:
+            from pixel_provider.connection_import import MAX_REQUEST, ERRORS, inspect_connection
+            from pixel_provider.store import StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Connection inspection unavailable"}, no_store=True)
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                    or self.headers.get("Transfer-Encoding") is not None):
+                json_response(self, 400, {"error": "Invalid request framing"}, no_store=True)
+                return
+            length = int(lengths[0])
+            if not 0 < length <= MAX_REQUEST:
+                json_response(self, 413 if length > MAX_REQUEST else 400,
+                              {"error": "Invalid request size"}, no_store=True)
+                return
+            old_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(10)
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(old_timeout)
+            if len(raw) != length:
+                raise StoreError('invalid-request')
+            result = inspect_connection(decode_document(raw))
+        except StoreError as error:
+            reason = error.code if error.code in ERRORS else 'invalid-request'
+            code = 409 if reason == 'connection-probe-busy' else 400 if reason in {
+                'invalid-request', 'invalid-connection', 'connection-endpoint-not-confirmed',
+                'unsafe-connection-address'} else 503
+            json_response(self, code, {"error": "Connection inspection failed", "code": reason}, no_store=True)
+            return
+        except (OSError, ValueError, TypeError, RecursionError):
+            json_response(self, 503, {"error": "Connection inspection unavailable"}, no_store=True)
+            return
+        json_response(self, 200, result, no_store=True)
+
+    def _handle_pixel_providers(self, *, save):
+        """Provider Settings only; does not activate routes or change privileges."""
+        if not check_auth(self):
+            return
+        try:
+            from pixel_provider.host_api import get_configuration, save_configuration
+            from pixel_provider.store import MAX_BYTES, StoreError, decode_document
+        except ImportError:
+            json_response(self, 503, {"error": "Provider Settings are unavailable"})
+            return
+        try:
+            if save:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    json_response(self, 400, {"error": "Invalid provider request framing"})
+                    return
+                length = int(lengths[0])
+                if length > MAX_BYTES:
+                    json_response(self, 413, {"error": "Provider configuration exceeds size limit"})
+                    return
+                if length == 0:
+                    json_response(self, 400, {"error": "Provider configuration is required"})
+                    return
+                old_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    raw = self.rfile.read(length)
+                finally:
+                    self.connection.settimeout(old_timeout)
+                if len(raw) != length:
+                    raise StoreError("malformed-json")
+                result = save_configuration(DATA_DIR, decode_document(raw))
+            else:
+                result = get_configuration(DATA_DIR)
+        except StoreError as exc:
+            code = 409 if exc.code == "stale-revision" else 503
+            if save and exc.code in {"invalid-request", "invalid-config", "malformed-json", "credential-target-changed"}:
+                code = 400
+            json_response(self, code, {"error": "Provider Settings request failed", "code": exc.code})
+            return
+        except (OSError, ValueError, TypeError, RecursionError):
+            json_response(self, 503, {"error": "Provider Settings are unavailable"})
+            return
+        json_response(self, 200, result)
+
+    def _handle_setup_persona(self):
+        if not check_auth(self):
+            return
+        body = read_optional_json_body(self)
+        if body is None:
+            return
+        try:
+            _write_setup_persona(body)
+        except ValueError as exc:
+            json_response(self, 400, {"error": str(exc)})
+            return
+        except (OSError, RuntimeError) as exc:
+            logger.exception("Could not persist setup persona")
+            json_response(self, 500, {"error": f"Could not persist setup persona: {exc}"})
+            return
+        json_response(self, 200, {"success": True})
+
+    def _handle_setup_complete(self):
+        if not check_auth(self):
+            return
+        body = read_optional_json_body(self)
+        if body is None:
+            return
+        try:
+            _complete_setup()
+        except (OSError, RuntimeError) as exc:
+            logger.exception("Could not persist setup completion")
+            json_response(self, 500, {"error": f"Could not persist setup completion: {exc}"})
+            return
+        json_response(self, 200, {"success": True})
+
+    def _handle_remote_provider_plan(self):
+        """Validate a remote-provider lifecycle request without side effects."""
+        if not check_auth(self):
+            return
+        body = read_optional_json_body(self)
+        if body is None:
+            return
+        if _plan_remote_provider_lifecycle_operation is None:
+            json_response(
+                self,
+                501,
+                {"error": "Remote provider lifecycle planner is unavailable"},
+            )
+            return
+        try:
+            plan = _plan_remote_provider_lifecycle_operation(body)
+        except (_RemoteProviderLifecycleError, _RemoteProviderPolicyError) as exc:
+            json_response(self, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            logger.exception("remote-provider lifecycle planning failed")
+            json_response(self, 500, {"error": f"Remote provider planning failed: {exc}"})
+            return
+        json_response(self, 200, plan)
+
+    def _handle_remote_provider_apply(self):
+        """Apply a remote-provider lifecycle request through host-owned state."""
+        if not check_auth(self):
+            return
+        body = read_optional_json_body(self)
+        if body is None:
+            return
+        if _plan_remote_provider_lifecycle_operation is None:
+            json_response(
+                self,
+                501,
+                {"error": "Remote provider lifecycle planner is unavailable"},
+            )
+            return
+        lock_acquired = False
+        try:
+            plan = _plan_remote_provider_lifecycle_operation(body)
+            if not _model_activate_lock.acquire(blocking=False):
+                json_response(
+                    self,
+                    409,
+                    {"error": "A model or remote-provider activation is already in progress"},
+                )
+                return
+            lock_acquired = True
+            result = _apply_remote_provider_lifecycle_operation(body, plan)
+        except (_RemoteProviderLifecycleError, _RemoteProviderPolicyError) as exc:
+            json_response(self, 400, {"error": str(exc)})
+            return
+        except _RemoteProviderProbeError as exc:
+            json_response(
+                self,
+                getattr(exc, "status", 502),
+                {
+                    "error": getattr(exc, "message", str(exc)),
+                    "code": getattr(exc, "code", "provider_probe_failed"),
+                },
+            )
+            return
+        except _RemoteProviderApplyError as exc:
+            logger.exception("remote-provider lifecycle apply failed")
+            json_response(self, 500, {"error": str(exc), "rollback": exc.rollback})
+            return
+        except Exception as exc:
+            logger.exception("remote-provider lifecycle apply failed")
+            json_response(self, 500, {"error": f"Remote provider apply failed: {exc}"})
+            return
+        finally:
+            if lock_acquired:
+                _model_activate_lock.release()
+        json_response(self, 200, result)
+
+    def _handle_remote_provider_proof(self):
+        """Record a successful egress-owned remote-provider probe in host state."""
+        if not check_auth(self):
+            return
+        body = read_optional_json_body(self)
+        if body is None:
+            return
+        lock_acquired = False
+        try:
+            if not _model_activate_lock.acquire(blocking=False):
+                json_response(
+                    self,
+                    409,
+                    {"error": "A model or remote-provider activation is already in progress"},
+                )
+                return
+            lock_acquired = True
+            result = _record_remote_provider_egress_probe(body)
+        except ValueError as exc:
+            json_response(self, 400, {"error": str(exc)})
+            return
+        except RuntimeError as exc:
+            json_response(self, 409, {"error": str(exc)})
+            return
+        except Exception as exc:
+            logger.exception("remote-provider proof recording failed")
+            json_response(self, 500, {"error": f"Remote provider proof recording failed: {exc}"})
+            return
+        finally:
+            if lock_acquired:
+                _model_activate_lock.release()
+        json_response(self, 200, result)
+
+    def _handle_remote_provider_ssh_supervisor_status(self):
+        """Return redacted remote-provider SSH tunnel supervisor readiness."""
+        if not check_auth(self):
+            return
+        json_response(self, 200, _remote_provider_ssh_supervisor_status())
 
     def _handle_invalidate_compose_cache(self):
         """Drop the .compose-flags cache file so the next CLI call re-resolves it."""
@@ -1714,6 +7725,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             backup_id = body.get("backup_id")
             if not isinstance(backup_id, str) or not backup_id.strip():
                 backup_id = f"dashboard-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            elif not BACKUP_ID_RE.match(backup_id.strip()):
+                json_response(self, 400, {"error": "Invalid backup_id"})
+                return
             self._handle_update_backup(backup_id.strip())
         elif endpoint_action == "start":
             self._handle_update_start()
@@ -1770,8 +7784,21 @@ class AgentHandler(BaseHTTPRequestHandler):
     def _handle_update_start(self):
         global _update_thread
 
+        acquired, active = _begin_model_lifecycle("system_update")
+        if not acquired:
+            json_response(
+                self,
+                409,
+                {
+                    "success": False,
+                    **_model_lifecycle_conflict("system update", active),
+                },
+            )
+            return
+
         with _update_lock:
             if _update_thread is not None and _update_thread.is_alive():
+                _end_model_lifecycle("system_update")
                 json_response(self, 409, {
                     "success": False,
                     "status": "running",
@@ -1779,7 +7806,11 @@ class AgentHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            _write_update_status("queued", "update", started_at=_iso_now())
+            try:
+                _write_update_status("queued", "update", started_at=_iso_now())
+            except Exception:
+                _end_model_lifecycle("system_update")
+                raise
 
             def _run_background_update():
                 try:
@@ -1816,9 +7847,15 @@ class AgentHandler(BaseHTTPRequestHandler):
                         error=f"Update failed unexpectedly: {exc}",
                         finished_at=_iso_now(),
                     )
+                finally:
+                    _end_model_lifecycle("system_update")
 
-            _update_thread = threading.Thread(target=_run_background_update, daemon=True)
-            _update_thread.start()
+            try:
+                _update_thread = threading.Thread(target=_run_background_update, daemon=True)
+                _update_thread.start()
+            except Exception:
+                _end_model_lifecycle("system_update")
+                raise
 
         json_response(self, 202, {
             "success": True,
@@ -2191,6 +8228,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             logger.warning("env_update rejected: raw_text missing/empty from %s", client_ip)
             json_response(self, 400, {"error": "raw_text required"})
             return
+        enforced_values = {}
+        if _proxy_compose_enabled():
+            raw_text = _upsert_env_text(raw_text, "WEBUI_AUTH", "true")
+            enforced_values["WEBUI_AUTH"] = "true"
         backup = body.get("backup", True)
 
         schema_path = INSTALL_DIR / ".env.schema.json"
@@ -2247,15 +8288,17 @@ class AgentHandler(BaseHTTPRequestHandler):
         try:
             if backup and env_path.exists():
                 backup_dir = DATA_DIR / "config-backups"
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-                backup_path = backup_dir / f".env.backup.{timestamp}"
-                shutil.copy2(env_path, backup_path)
+                backup_path = _copy_unique_env_backup(env_path, backup_dir)
                 backup_relative_path = f"data/{backup_path.relative_to(DATA_DIR).as_posix()}"
 
             payload_text = raw_text if raw_text.endswith("\n") else raw_text + "\n"
             tmp_path = env_path.with_name(".env.tmp")
             tmp_path.write_text(payload_text, encoding="utf-8")
+            # .env holds service secrets (DASHBOARD_API_KEY, ODS_AGENT_KEY,
+            # JWT_SECRET, OAuth secrets). The fresh tmp file is created at the
+            # umask default (0644); tighten before os.replace() swaps it in so
+            # the live .env keeps mode 0600 instead of inheriting 0644.
+            os.chmod(tmp_path, 0o600)
             os.replace(str(tmp_path), str(env_path))
         except OSError as exc:
             logger.warning("env_update OSError from %s: %s", client_ip, exc)
@@ -2265,7 +8308,11 @@ class AgentHandler(BaseHTTPRequestHandler):
             _model_activate_lock.release()
 
         logger.info(".env updated via host agent from %s (backup=%s)", client_ip, backup_relative_path or "none")
-        json_response(self, 200, {"status": "ok", "backup_path": backup_relative_path})
+        json_response(self, 200, {
+            "status": "ok",
+            "backup_path": backup_relative_path,
+            "enforced_values": enforced_values,
+        })
 
     def _handle_core_recreate(self):
         if not check_auth(self):
@@ -2365,7 +8412,6 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not isinstance(sid, str) or not SERVICE_ID_RE.match(sid):
             json_response(self, 400, {"error": "Invalid service_id"})
             return
-
         ext_dir = _find_ext_dir(sid)
         if ext_dir is None:
             json_response(self, 404, {"error": f"Extension not found: {sid}"})
@@ -2429,6 +8475,10 @@ class AgentHandler(BaseHTTPRequestHandler):
         sid = body.get("service_id", "")
         if not isinstance(sid, str) or not SERVICE_ID_RE.match(sid):
             json_response(self, 400, {"error": "Invalid service_id"})
+            return
+        preserve_existing = body.get("preserve_existing", False)
+        if not isinstance(preserve_existing, bool):
+            json_response(self, 400, {"error": "preserve_existing must be a boolean"})
             return
 
         # Only user-installed extensions ship a config/ subdir for sync
@@ -2521,7 +8571,13 @@ class AgentHandler(BaseHTTPRequestHandler):
             json_response(self, 500, {"error": f"Failed to prepare config dir: {exc}"})
             return
 
-        target = (install_config / sid).resolve()
+        target_candidate = install_config / sid
+        if target_candidate.is_symlink():
+            json_response(self, 400, {
+                "error": f"config sync refused: target is a symlink for {sid}",
+            })
+            return
+        target = target_candidate.resolve()
         # Path-traversal guard: target must stay under install_config. Always true
         # because sid is validated against SERVICE_ID_RE above (no slashes / dots),
         # but kept as defense-in-depth in case the regex ever loosens.
@@ -2531,6 +8587,18 @@ class AgentHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if target.is_dir():
+            for root, dirs, files in os.walk(str(target), followlinks=False):
+                for name in dirs + files:
+                    if (Path(root) / name).is_symlink():
+                        json_response(self, 400, {
+                            "error": (
+                                f"config sync refused: existing target symlink {name} "
+                                f"for {sid}"
+                            ),
+                        })
+                        return
+
         synced: list[str] = []
         lock = _service_locks[sid]
         if not lock.acquire(blocking=False):
@@ -2538,10 +8606,20 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         try:
             try:
-                shutil.copytree(
-                    str(src_svc), str(target),
-                    dirs_exist_ok=True, symlinks=False,
-                )
+                if preserve_existing:
+                    for source_path in sorted(src_svc.rglob("*")):
+                        relative = source_path.relative_to(src_svc)
+                        target_path = target / relative
+                        if source_path.is_dir():
+                            target_path.mkdir(parents=True, exist_ok=True)
+                        elif source_path.is_file() and not target_path.exists():
+                            target_path.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(source_path, target_path)
+                else:
+                    shutil.copytree(
+                        str(src_svc), str(target),
+                        dirs_exist_ok=True, symlinks=False,
+                    )
                 synced.append(sid)
             except OSError as exc:
                 json_response(self, 500, {
@@ -2572,6 +8650,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             "service_id": sid,
             "synced": synced,
             "skipped": out_of_scope,
+            # Echo the honored mode so callers can detect an agent that
+            # predates preserve_existing instead of silently full-copying
+            # over user config during update/rollback.
+            "preserve_existing": bool(preserve_existing),
         })
 
     def _handle_logs(self):
@@ -2843,6 +8925,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             "GPU_BACKEND": GPU_BACKEND,
             "HOOK_NAME": hook_name,
         }
+        for runtime_key in ("DOCKER_HOST", "XDG_RUNTIME_DIR"):
+            runtime_value = os.environ.get(runtime_key, "")
+            if runtime_value:
+                hook_env[runtime_key] = runtime_value
         bash = _find_usable_bash()
         if not bash:
             json_response(self, 500, {
@@ -2977,6 +9063,16 @@ class AgentHandler(BaseHTTPRequestHandler):
                 # Step 3: Start
                 _write_progress(service_id, "starting", "Starting container...")
                 _precreate_data_dirs(service_id)
+                try:
+                    _repair_rootless_data_ownership(service_id)
+                except RuntimeError as exc:
+                    _write_progress(
+                        service_id,
+                        "error",
+                        "Installation failed",
+                        error=str(exc),
+                    )
+                    return
                 start_result = subprocess.run(
                     ["docker", "compose"] + flags + ["up", "-d", service_id],
                     cwd=str(INSTALL_DIR), capture_output=True, text=True,
@@ -3083,20 +9179,14 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         try:
             models_dir = INSTALL_DIR / "data" / "models"
-            library_path = INSTALL_DIR / "config" / "model-library.json"
             env_path = INSTALL_DIR / ".env"
 
-            # Load library. A missing file is fine (fresh install); an
-            # unreadable/malformed file is a real error — surface it as 500
-            # rather than silently returning an empty catalog.
-            library = []
-            if library_path.exists():
-                try:
-                    library = json.loads(library_path.read_text(encoding="utf-8")).get("models", [])
-                except (json.JSONDecodeError, OSError):
-                    logger.exception("Model library catalog unavailable")
-                    json_response(self, 500, {"error": "Model catalog unavailable"})
-                    return
+            try:
+                library = _load_model_library_records()
+            except RuntimeError as exc:
+                logger.exception("Model library catalog unavailable")
+                json_response(self, 500, {"error": str(exc)})
+                return
 
             # Scan downloaded GGUFs
             downloaded = {}
@@ -3128,13 +9218,25 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         status_path = INSTALL_DIR / "data" / "model-download-status.json"
         if not status_path.exists():
-            json_response(self, 200, {"status": "idle"})
+            data = {"status": "idle"}
+            data.update(_model_lifecycle_status())
+            _verify_switchboard_route_for_status(data, "model-status")
+            _project_switchboard_agent_viability(data)
+            json_response(self, 200, data)
             return
         try:
-            data = json.loads(status_path.read_text(encoding="utf-8"))
+            data = _read_model_status(status_path)
+            data = _normalize_model_download_status(status_path, data)
+            data.update(_model_lifecycle_status())
+            _verify_switchboard_route_for_status(data, "model-status")
+            _project_switchboard_agent_viability(data)
             json_response(self, 200, data)
         except (json.JSONDecodeError, OSError):
-            json_response(self, 200, {"status": "idle"})
+            data = {"status": "idle"}
+            data.update(_model_lifecycle_status())
+            _verify_switchboard_route_for_status(data, "model-status")
+            _project_switchboard_agent_viability(data)
+            json_response(self, 200, data)
 
     def _handle_model_download(self):
         """Start async model download. Only one download at a time.
@@ -3144,7 +9246,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         {"file": ..., "url": ...} dicts.  The first part's filename is
         used as gguf_file for status tracking.
         """
-        global _model_download_thread
+        global _model_download_cancelable, _model_download_thread
         if not check_auth(self):
             return
         body = read_json_body(self)
@@ -3168,93 +9270,205 @@ class AgentHandler(BaseHTTPRequestHandler):
         else:
             download_plan = [(gguf_file, gguf_url)]
 
-        # Validate against library (prevent arbitrary URL downloads).
-        # Also harvest expected SHA256s keyed by filename so verification can
-        # cover every part of split-file downloads, not just single-file models.
-        library_path = INSTALL_DIR / "config" / "model-library.json"
+        # Validate the complete request against the library. A split request
+        # must include every catalog part; accepting a subset can otherwise
+        # create a false-complete model that llama.cpp cannot load.
         allowed = False
-        # Sentinel: distinguishes "catalog unreadable/missing" (500) from
-        # "catalog readable but model not listed" (403). Conflating the two
-        # masks broken installs as policy denials.
-        catalog_ok = False
-        expected_sha_by_file: dict = {}
-        if library_path.exists():
-            try:
-                lib = json.loads(library_path.read_text(encoding="utf-8"))
-                catalog_ok = True
-                for m in lib.get("models", []):
-                    if m.get("gguf_file") != gguf_file:
-                        continue
-                    if gguf_parts:
-                        # Verify every (file, url) in the request matches the library
-                        lib_parts_meta = {
-                            (p["file"], p["url"]): p.get("sha256", "")
-                            for p in m.get("gguf_parts", [])
-                            if p.get("file") and p.get("url")
-                        }
-                        req_parts = set(download_plan)
-                        if req_parts and req_parts <= set(lib_parts_meta.keys()):
-                            allowed = True
-                            expected_sha_by_file = {
-                                file: lib_parts_meta[(file, url)]
-                                for file, url in download_plan
-                            }
-                    elif m.get("gguf_url") == gguf_url:
-                        allowed = True
-                        expected_sha_by_file = {gguf_file: m.get("gguf_sha256", "")}
-                    break
-            except (json.JSONDecodeError, OSError):
-                logger.exception("Model library catalog unavailable")
-                json_response(self, 500, {"error": "Model catalog unavailable"})
-                return
-        if not catalog_ok:
-            json_response(self, 500, {"error": "Model catalog unavailable"})
+        manifest = None
+        try:
+            library = _load_model_library_records()
+        except RuntimeError as exc:
+            logger.exception("Model library catalog unavailable")
+            json_response(self, 500, {"error": str(exc)})
             return
+        for m in library:
+            if m.get("gguf_file") != gguf_file:
+                continue
+            candidate_manifest = _model_download_manifest(m)
+            if candidate_manifest is None:
+                break
+            if gguf_parts:
+                catalog_plan = [
+                    (artifact["file"], artifact["url"])
+                    for artifact in candidate_manifest["artifacts"]
+                ]
+                if download_plan == catalog_plan:
+                    allowed = True
+                    manifest = candidate_manifest
+            elif (
+                len(candidate_manifest["artifacts"]) == 1
+                and candidate_manifest["artifacts"][0]["url"] == gguf_url
+            ):
+                allowed = True
+                manifest = candidate_manifest
+            break
         if not allowed:
             json_response(self, 403, {"error": "Model not in library catalog"})
+            return
+        if manifest is None:
+            json_response(self, 500, {"error": "Model catalog manifest is invalid"})
             return
 
         models_dir = INSTALL_DIR / "data" / "models"
         status_path = INSTALL_DIR / "data" / "model-download-status.json"
-        # For split models, check ALL parts exist (not just the first)
-        all_downloaded = all(_model_file_ready(models_dir / fn) for fn, _ in download_plan)
-        if all_downloaded:
+        artifact_by_file = {
+            artifact["file"]: artifact
+            for artifact in manifest["artifacts"]
+        }
+        artifact_paths = {}
+        for artifact in manifest["artifacts"]:
+            target = _safe_model_artifact_path(models_dir, artifact["file"])
+            if target is None:
+                json_response(self, 500, {"error": "Model catalog contains an unsafe filename"})
+                return
+            artifact_paths[artifact["file"]] = target
+
+        lifecycle_acquired, active = _begin_model_lifecycle("model_download", gguf_file)
+        if not lifecycle_acquired:
+            json_response(
+                self,
+                409,
+                _model_lifecycle_conflict("model download", active),
+            )
+            return
+
+        # Existing files are reusable only after exact catalog verification.
+        # This intentionally hashes them before returning already_downloaded;
+        # non-empty alone is not evidence that a prior transfer completed.
+        valid_preexisting_files = set()
+        invalid_existing_files = {}
+        try:
+            for filename, target in artifact_paths.items():
+                valid, reason = _verify_model_artifact(target, artifact_by_file[filename])
+                if valid:
+                    valid_preexisting_files.add(filename)
+                elif target.exists():
+                    invalid_existing_files[filename] = reason
+        except Exception:
+            _end_model_lifecycle("model_download")
+            raise
+
+        if len(valid_preexisting_files) == len(download_plan):
             # A previous process can leave stale "downloading" status after the
             # final file is already on disk. Normalize that here so the
             # dashboard stops showing phantom progress.
             _write_model_status(status_path, "complete", gguf_file, 0, 0)
+            _end_model_lifecycle("model_download")
             json_response(self, 200, {"status": "already_downloaded"})
             return
-        for fn, _ in download_plan:
-            target = models_dir / fn
-            if target.is_file() and not _model_file_ready(target):
-                target.unlink(missing_ok=True)
+
+        for filename, reason in invalid_existing_files.items():
+            logger.warning("Discarding invalid existing model artifact %s: %s", filename, reason)
+            try:
+                artifact_paths[filename].unlink(missing_ok=True)
+            except OSError as exc:
+                _end_model_lifecycle("model_download")
+                json_response(
+                    self,
+                    500,
+                    {"error": f"Invalid model artifact could not be replaced: {filename}: {exc}"},
+                )
+                return
         pending_download_plan = [
             (idx, fn, url)
             for idx, (fn, url) in enumerate(download_plan, 1)
-            if not _model_file_ready(models_dir / fn)
+            if fn not in valid_preexisting_files
         ]
 
         # Check for concurrent download
         with _model_download_lock:
             if _model_download_thread is not None and _model_download_thread.is_alive():
+                _end_model_lifecycle("model_download")
                 json_response(self, 409, {"error": "Another download is in progress"})
                 return
 
             _model_download_cancel.clear()
+            _model_download_cancelable = True
 
             def _download():
-                global _model_download_proc
+                global _model_download_cancelable, _model_download_proc
+                created_final_paths: set[Path] = set()
+                temp_paths: set[Path] = set()
+                cancel_cleanup_done = False
+
+                def _discard_cancelled_path(path: Path) -> str | None:
+                    if not path.exists():
+                        return None
+                    try:
+                        path.unlink()
+                        return None
+                    except OSError as unlink_error:
+                        quarantine = path.with_name(
+                            f".{path.name}.cancelled-{threading.get_ident()}-{time.time_ns()}"
+                        )
+                        try:
+                            os.replace(str(path), str(quarantine))
+                            logger.warning(
+                                "Quarantined cancelled model artifact %s as %s after unlink failed: %s",
+                                path.name,
+                                quarantine.name,
+                                unlink_error,
+                            )
+                            return None
+                        except OSError as quarantine_error:
+                            return (
+                                f"{path.name}: unlink failed ({unlink_error}); "
+                                f"quarantine failed ({quarantine_error})"
+                            )
+
+                def _finish_cancelled_download() -> None:
+                    nonlocal cancel_cleanup_done
+                    if cancel_cleanup_done:
+                        return
+                    cancel_cleanup_done = True
+                    cleanup_errors = []
+                    for path in sorted(temp_paths | created_final_paths, key=str):
+                        error = _discard_cancelled_path(path)
+                        if error:
+                            cleanup_errors.append(error)
+                    message = "Download cancelled by user"
+                    if cleanup_errors:
+                        message += "; cleanup incomplete: " + "; ".join(cleanup_errors)
+                    _write_model_status(
+                        status_path,
+                        "cancelled" if not cleanup_errors else "failed",
+                        gguf_file,
+                        0,
+                        0,
+                        message,
+                    )
+                    logger.info("Model download cancelled: %s", gguf_file)
+
                 try:
                     models_dir.mkdir(parents=True, exist_ok=True)
+                    for _part_idx, part_file_name, part_url in pending_download_plan:
+                        url_error = _model_download_url_error(part_url)
+                        if url_error:
+                            logger.error("Model download rejected for %s: %s", part_file_name, url_error)
+                            _write_model_status(
+                                status_path,
+                                "failed",
+                                part_file_name,
+                                0,
+                                0,
+                                url_error,
+                            )
+                            return
                     label = gguf_file if len(download_plan) == 1 else f"{gguf_file} ({len(download_plan)} parts)"
                     _write_model_status(status_path, "downloading", label, 0, 0)
 
                     for part_idx, part_file_name, part_url in pending_download_plan:
                         if _model_download_cancel.is_set():
-                            break
-                        part_target = models_dir / part_file_name
-                        part_tmp = models_dir / f"{part_file_name}.part"
+                            _finish_cancelled_download()
+                            return
+                        part_target = artifact_paths[part_file_name]
+                        part_tmp = _safe_model_artifact_path(
+                            models_dir,
+                            f"{part_file_name}.part",
+                        )
+                        if part_tmp is None:
+                            raise RuntimeError(f"Unsafe temporary model filename: {part_file_name}.part")
+                        temp_paths.add(part_tmp)
                         part_label = part_file_name if len(download_plan) == 1 else f"{part_file_name} (part {part_idx}/{len(download_plan)})"
 
                         # Get real file size by following redirects and reading final Content-Length
@@ -3303,57 +9517,95 @@ class AgentHandler(BaseHTTPRequestHandler):
                         # be killed from the cancel handler or _poll_progress thread.
                         success = False
                         last_error = ""
-                        for attempt in range(1, 4):
-                            if _model_download_cancel.is_set():
-                                break
-                            if attempt > 1:
-                                logger.info("Model download retry %d/3 for %s", attempt, part_file_name)
-                                # Use wait() instead of sleep() so cancel is honored immediately
-                                _model_download_cancel.wait(5)
-                            proc = subprocess.Popen(
-                                ["curl", "-fSL", "-C", "-", "--connect-timeout", "30",
-                                 "-o", str(part_tmp), part_url],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            )
-                            _model_download_proc = proc
-                            try:
-                                proc.wait(timeout=14400)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                proc.wait(timeout=5)
-                            _model_download_proc = None
-
-                            if _model_download_cancel.is_set():
-                                break
-                            if proc.returncode == 0:
-                                try:
-                                    part_tmp.rename(part_target)
-                                except OSError as exc:
-                                    last_error = f"Download finished but final file could not be moved into place: {exc}"
-                                else:
-                                    if _model_file_ready(part_target):
-                                        success = True
+                        try:
+                            for attempt in range(1, 4):
+                                if _model_download_cancel.is_set():
+                                    break
+                                if attempt > 1:
+                                    logger.info("Model download retry %d/3 for %s", attempt, part_file_name)
+                                    # Use wait() instead of sleep() so cancel is honored immediately
+                                    _model_download_cancel.wait(5)
+                                    if _model_download_cancel.is_set():
                                         break
-                                    last_error = "Download finished but model file is missing or empty"
-                                    part_target.unlink(missing_ok=True)
-                            else:
-                                last_error = f"curl exited with code {proc.returncode}"
-                            _write_model_status(
-                                status_path,
-                                "downloading",
-                                part_label,
-                                0,
-                                part_total,
-                                f"Retry {attempt}/3: {last_error}",
-                            )
+                                proc = subprocess.Popen(
+                                    ["curl", "-fSL", "-sS", "-C", "-", "--connect-timeout", "30",
+                                     "-o", str(part_tmp), part_url],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE,
+                                    text=True,
+                                )
+                                _model_download_proc = proc
+                                stderr_text = ""
+                                try:
+                                    _, stderr_text = proc.communicate(timeout=14400)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    try:
+                                        _, stderr_text = proc.communicate(timeout=5)
+                                    except subprocess.TimeoutExpired:
+                                        proc.kill()
+                                        proc.wait(timeout=5)
+                                finally:
+                                    _model_download_proc = None
 
-                        _stop_progress.set()
-                        progress_thread.join(timeout=3)
+                                if _model_download_cancel.is_set():
+                                    break
+                                downloaded = proc.returncode == 0
+                                if not downloaded:
+                                    curl_error = _format_curl_download_error(proc.returncode, stderr_text)
+                                    if _parse_huggingface_resolve_url(part_url) is not None:
+                                        _write_model_status(
+                                            status_path,
+                                            "downloading",
+                                            part_label,
+                                            0,
+                                            part_total,
+                                            f"Retry {attempt}/3: {curl_error}; trying Hugging Face Hub fallback",
+                                        )
+                                        hub_ok, hub_error = _download_huggingface_artifact(
+                                            part_url,
+                                            part_tmp,
+                                            _model_download_cancel,
+                                            status_path=status_path,
+                                            status_label=part_label,
+                                            part_total=part_total,
+                                            status_error=f"Retry {attempt}/3: {curl_error}",
+                                        )
+                                        downloaded = hub_ok
+                                        if not hub_ok:
+                                            last_error = f"{curl_error}; {hub_error}"
+                                    else:
+                                        last_error = curl_error
+
+                                if _model_download_cancel.is_set():
+                                    break
+                                if downloaded:
+                                    try:
+                                        part_tmp.replace(part_target)
+                                        created_final_paths.add(part_target)
+                                    except OSError as exc:
+                                        last_error = f"Download finished but final file could not be moved into place: {exc}"
+                                    else:
+                                        if _model_file_ready(part_target):
+                                            success = True
+                                            break
+                                        last_error = "Download finished but model file is missing or empty"
+                                        part_target.unlink(missing_ok=True)
+                                        created_final_paths.discard(part_target)
+                                _write_model_status(
+                                    status_path,
+                                    "downloading",
+                                    part_label,
+                                    0,
+                                    part_total,
+                                    f"Retry {attempt}/3: {last_error}",
+                                )
+                        finally:
+                            _stop_progress.set()
+                            progress_thread.join(timeout=3)
 
                         if _model_download_cancel.is_set():
-                            part_tmp.unlink(missing_ok=True)
-                            _write_model_status(status_path, "cancelled", gguf_file, 0, 0, "Download cancelled by user")
-                            logger.info("Model download cancelled: %s", gguf_file)
+                            _finish_cancelled_download()
                             return
 
                         if not success:
@@ -3368,66 +9620,84 @@ class AgentHandler(BaseHTTPRequestHandler):
                             )
                             return
 
-                    # Verify SHA256 for every downloaded part. Catalog is the
-                    # source of truth: split-file models carry per-part sha256
-                    # in expected_sha_by_file, single-file models carry one
-                    # entry. Empty checksum -> warn (do not silently skip), so
-                    # missing catalog entries surface during operator review.
-                    import hashlib
                     if _model_download_cancel.is_set():
-                        _write_model_status(status_path, "cancelled", gguf_file, 0, 0, "Download cancelled by user")
+                        _finish_cancelled_download()
                         return
-                    for part_idx, (part_file_name, _) in enumerate(download_plan, 1):
-                        expected = expected_sha_by_file.get(part_file_name, "")
-                        final_target = models_dir / part_file_name
-                        if not _model_file_ready(final_target):
-                            _write_model_status(
-                                status_path,
-                                "failed",
-                                part_file_name,
-                                0,
-                                0,
-                                "Download finished but model file is missing or empty",
-                            )
-                            return
-                        if not expected:
-                            logger.warning(
-                                "SHA256 verification skipped for %s: no checksum in model-library.json",
-                                part_file_name,
-                            )
-                            continue
-                        final_size = final_target.stat().st_size
+                    for part_idx, artifact in enumerate(manifest["artifacts"], 1):
+                        part_file_name = artifact["file"]
+                        final_target = artifact_paths[part_file_name]
+                        try:
+                            final_size = final_target.stat().st_size
+                        except OSError:
+                            final_size = 0
                         verify_label = (
                             part_file_name
                             if len(download_plan) == 1
                             else f"{part_file_name} (part {part_idx}/{len(download_plan)})"
                         )
                         _write_model_status(status_path, "verifying", verify_label, final_size, final_size)
-                        sha = hashlib.sha256()
-                        with open(final_target, "rb") as f:
-                            for chunk in iter(lambda: f.read(1048576), b""):
-                                sha.update(chunk)
-                        actual = sha.hexdigest()
-                        if actual != expected:
-                            final_target.unlink(missing_ok=True)
+                        valid, reason = _verify_model_artifact(
+                            final_target,
+                            artifact,
+                            _model_download_cancel,
+                        )
+                        if _model_download_cancel.is_set():
+                            _finish_cancelled_download()
+                            return
+                        if not valid:
+                            if final_target in created_final_paths:
+                                final_target.unlink(missing_ok=True)
+                                created_final_paths.discard(final_target)
                             _write_model_status(
                                 status_path,
                                 "failed",
                                 part_file_name,
                                 0,
                                 0,
-                                f"SHA256 mismatch: expected {expected[:12]}..., got {actual[:12]}...",
+                                reason,
                             )
                             return
 
-                    _write_model_status(status_path, "complete", gguf_file, 0, 0)
+                    with _model_download_lock:
+                        cancelled_before_commit = _model_download_cancel.is_set()
+                        if not cancelled_before_commit:
+                            _model_download_cancelable = False
+                            _write_model_status(status_path, "complete", gguf_file, 0, 0)
+                    if cancelled_before_commit:
+                        _finish_cancelled_download()
+                        return
                     logger.info("Model download complete: %s (%d parts)", gguf_file, len(download_plan))
                 except Exception as exc:
-                    logger.error("Model download failed: %s", exc)
-                    _write_model_status(status_path, "failed", gguf_file, 0, 0, str(exc))
+                    if _model_download_cancel.is_set():
+                        _finish_cancelled_download()
+                    else:
+                        for path in temp_paths:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                logger.warning("Could not remove failed model temporary file %s", path)
+                        logger.error("Model download failed: %s", exc)
+                        _write_model_status(status_path, "failed", gguf_file, 0, 0, str(exc))
+                finally:
+                    _model_download_proc = None
+                    with _model_download_lock:
+                        late_cancel = (
+                            _model_download_cancelable
+                            and _model_download_cancel.is_set()
+                            and not cancel_cleanup_done
+                        )
+                        _model_download_cancelable = False
+                    if late_cancel:
+                        _finish_cancelled_download()
+                    _end_model_lifecycle("model_download")
 
-            _model_download_thread = threading.Thread(target=_download, daemon=True)
-            _model_download_thread.start()
+            try:
+                _model_download_thread = threading.Thread(target=_download, daemon=True)
+                _model_download_thread.start()
+            except Exception:
+                _model_download_cancelable = False
+                _end_model_lifecycle("model_download")
+                raise
 
         json_response(self, 200, {"status": "started"})
 
@@ -3435,14 +9705,23 @@ class AgentHandler(BaseHTTPRequestHandler):
         """Cancel an in-progress model download."""
         if not check_auth(self):
             return
+        # Consume an optional framed body before the POST connection closes.
+        # Leaving request bytes unread can make Windows send a TCP reset and
+        # discard the otherwise valid response before the client receives it.
+        if read_optional_json_body(self) is None:
+            return
         with _model_download_lock:
-            if _model_download_thread is None or not _model_download_thread.is_alive():
+            if (
+                _model_download_thread is None
+                or not _model_download_thread.is_alive()
+                or not _model_download_cancelable
+            ):
                 json_response(self, 200, {"status": "no_download"})
                 return
-        _model_download_cancel.set()
-        # Capture local reference to avoid TOCTOU race — the download thread
-        # may null out _model_download_proc between the check and kill.
-        proc_ref = _model_download_proc
+            _model_download_cancel.set()
+            # Capture under the same state lock; the worker may clear the
+            # global process reference as soon as curl exits.
+            proc_ref = _model_download_proc
         if proc_ref is not None:
             try:
                 proc_ref.kill()
@@ -3459,22 +9738,319 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
 
         model_id = body.get("model_id", "")
-        if not model_id:
+        if not isinstance(model_id, str) or not model_id.strip():
             json_response(self, 400, {"error": "model_id is required"})
             return
+        model_id = model_id.strip()
+        if any(character in model_id for character in "\r\n\x00"):
+            json_response(self, 400, {"error": "model_id contains invalid characters"})
+            return
 
-        if not _model_activate_lock.acquire(blocking=False):
-            json_response(self, 409, {"error": "Another model activation is in progress"})
+        requested_context_length = body.get("context_length")
+        if requested_context_length is not None:
+            if (
+                isinstance(requested_context_length, bool)
+                or not isinstance(requested_context_length, int)
+                or not _MIN_MODEL_CONTEXT <= requested_context_length <= _MAX_MODEL_CONTEXT
+            ):
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            f"context_length must be a safe integer of at least "
+                            f"{_MIN_MODEL_CONTEXT}"
+                        )
+                    },
+                )
+                return
+
+        requested_tier = body.get("tier")
+        if requested_tier is not None:
+            if not isinstance(requested_tier, str):
+                json_response(self, 400, {"error": "tier must be a string"})
+                return
+            requested_tier = requested_tier.strip().upper()
+            if (
+                not _MODEL_TIER_RE.fullmatch(requested_tier)
+                or requested_tier not in _MODEL_TIERS
+            ):
+                json_response(self, 400, {"error": "tier is not supported"})
+                return
+
+        acquired, active_model_id = _begin_model_activation(model_id)
+        if not acquired:
+            with _model_lifecycle_state_lock:
+                active_operation = _model_lifecycle_operation
+            json_response(
+                self,
+                409,
+                {
+                    "error": (
+                        "Another model activation is in progress"
+                        if active_operation == "model_activation"
+                        else f"Cannot activate a model while {active_operation or 'another operation'} is in progress"
+                    ),
+                    "code": "model_lifecycle_busy",
+                    "activeOperation": active_operation,
+                    "activeModelId": active_model_id,
+                },
+            )
             return
 
         try:
-            self._do_model_activate(model_id)
+            activation_options = {}
+            if requested_context_length is not None:
+                activation_options["requested_context_length"] = requested_context_length
+            if requested_tier is not None:
+                activation_options["requested_tier"] = requested_tier
+            self._do_model_activate(model_id, **activation_options)
         finally:
-            _model_activate_lock.release()
+            _end_model_activation()
 
-    def _do_model_activate(self, model_id: str):
+    def _handle_windows_lemonade_runtime_ensure(self):
+        """Ensure the configured Windows Lemonade runtime is alive and loaded."""
+        if not check_auth(self):
+            return
+        body = read_json_body(self)
+        if body is None:
+            return
+
+        model_id = body.get("model_id", "")
+        gguf_file = body.get("gguf_file", "")
+        if model_id is not None and not isinstance(model_id, str):
+            json_response(self, 400, {"error": "model_id must be a string"})
+            return
+        if gguf_file is not None and not isinstance(gguf_file, str):
+            json_response(self, 400, {"error": "gguf_file must be a string"})
+            return
+
+        active_id = str(model_id or gguf_file or "configured-lemonade")
+        acquired, active_model_id = _begin_model_activation(active_id)
+        if not acquired:
+            with _model_lifecycle_state_lock:
+                active_operation = _model_lifecycle_operation
+            json_response(
+                self,
+                409,
+                {
+                    "error": (
+                        "Another model activation is in progress"
+                        if active_operation == "model_activation"
+                        else f"Cannot ensure Lemonade runtime while {active_operation or 'another operation'} is in progress"
+                    ),
+                    "code": "model_lifecycle_busy",
+                    "activeOperation": active_operation,
+                    "activeModelId": active_model_id,
+                },
+            )
+            return
+
+        try:
+            self._do_windows_lemonade_runtime_ensure(
+                str(model_id or ""),
+                str(gguf_file or ""),
+            )
+        finally:
+            _end_model_activation()
+
+    def _do_windows_lemonade_runtime_ensure(self, model_id: str = "", gguf_file: str = ""):
+        env_path = INSTALL_DIR / ".env"
+        try:
+            env = load_env(env_path)
+        except (OSError, UnicodeError) as exc:
+            logger.exception("Windows Lemonade runtime ensure could not read .env")
+            json_response(self, 500, {"error": f"Windows Lemonade runtime ensure failed: {exc}"})
+            return
+
+        if not _is_windows_host_lemonade(env):
+            json_response(
+                self,
+                409,
+                {
+                    "error": "Windows Lemonade runtime ensure is only available for host-managed Windows Lemonade installs",
+                    "code": "unsupported_runtime",
+                },
+            )
+            return
+        if not _windows_lemonade_is_managed(env):
+            json_response(
+                self,
+                409,
+                {
+                    "error": "Refusing to manage externally configured Windows Lemonade",
+                    "code": "external_runtime",
+                },
+            )
+            return
+
+        target_gguf = (gguf_file or str(env.get("GGUF_FILE") or "")).strip()
+        if not target_gguf:
+            json_response(self, 400, {"error": "gguf_file is required"})
+            return
+        target = _safe_model_artifact_path(INSTALL_DIR / "data" / "models", target_gguf)
+        if target is None:
+            json_response(self, 400, {"error": "Invalid model file path"})
+            return
+        if not _model_file_ready(target):
+            json_response(self, 400, {"error": f"Model file not downloaded or empty: {target_gguf}"})
+            return
+
+        llm_model_name = str(model_id or _local_model_name_from_gguf(target_gguf)).strip()
+        if not llm_model_name:
+            json_response(self, 400, {"error": "model_id could not be resolved"})
+            return
+        previous_env = dict(env)
+        lemonade_path = INSTALL_DIR / "config" / "litellm" / "lemonade.yaml"
+        try:
+            env_snapshot = _snapshot_text_file(env_path)
+            lemonade_snapshot = _snapshot_text_file(lemonade_path)
+        except Exception:
+            logger.exception("Windows Lemonade runtime ensure could not snapshot active state")
+            json_response(
+                self,
+                500,
+                {"error": "Windows Lemonade runtime ensure could not snapshot active state"},
+            )
+            return
+
+        mutation_started = False
+        try:
+            mutation_started = True
+            env["GGUF_FILE"] = target_gguf
+            env["LLM_MODEL"] = llm_model_name
+            _upsert_env_value(env_path, "GGUF_FILE", target_gguf)
+            _upsert_env_value(env_path, "LLM_MODEL", llm_model_name)
+
+            if _live_runtime_has_model(env, target_gguf) is not True:
+                _restart_windows_lemonade(env)
+
+            lemonade_base_url = _lemonade_runtime_base_url(env)
+            lemonade_model_id = _resolve_lemonade_model_id(
+                env,
+                target_gguf,
+                base_url=lemonade_base_url,
+            )
+            if not lemonade_model_id:
+                raise RuntimeError(
+                    f"Could not resolve Lemonade model ID for {target_gguf}"
+                )
+
+            env["LEMONADE_MODEL"] = lemonade_model_id
+            _upsert_env_value(env_path, "LEMONADE_MODEL", lemonade_model_id)
+            _write_lemonade_config(INSTALL_DIR, target_gguf, lemonade_model_id)
+            json_response(
+                self,
+                200,
+                {
+                    "status": "configured",
+                    "model_id": model_id or llm_model_name,
+                    "gguf_file": target_gguf,
+                    "lemonade_model_id": lemonade_model_id,
+                },
+            )
+        except Exception:
+            logger.exception("Windows Lemonade runtime ensure failed")
+            rolled_back = False
+            rollback_errors: list[str] = []
+            if mutation_started:
+                try:
+                    _restore_bound_env_file(env_path, env_snapshot)
+                    _restore_text_file(lemonade_path, lemonade_snapshot)
+                except Exception:
+                    logger.exception(
+                        "Windows Lemonade runtime ensure could not restore active files"
+                    )
+                    rollback_errors.append("active files could not be restored")
+
+                previous_gguf = str(previous_env.get("GGUF_FILE") or "").strip()
+                previous_llm_model = str(
+                    previous_env.get("LLM_MODEL") or previous_gguf
+                ).strip()
+                previous_lemonade_model = str(
+                    previous_env.get("LEMONADE_MODEL") or ""
+                ).strip()
+                if not rollback_errors and previous_gguf:
+                    try:
+                        _restart_windows_lemonade(previous_env)
+                        rollback_proof = _wait_for_model_readiness(
+                            previous_env,
+                            model_id=previous_llm_model,
+                            gguf_file=previous_gguf,
+                            llm_model_name=previous_llm_model,
+                            lemonade_model_id=previous_lemonade_model,
+                            attempts=12,
+                            initial_delay=0,
+                            interval=2,
+                            return_proof=True,
+                        )
+                        rolled_back = bool(rollback_proof)
+                        if not rolled_back:
+                            rollback_errors.append(
+                                "previous model readiness/completion proof failed"
+                            )
+                    except Exception:
+                        logger.exception(
+                            "Windows Lemonade runtime ensure rollback could not be proved"
+                        )
+                        rollback_errors.append(
+                            "previous runtime could not be restarted and proved"
+                        )
+                elif not previous_gguf:
+                    rollback_errors.append("previous GGUF identity was unavailable")
+
+            payload = {
+                "error": (
+                    "Windows Lemonade runtime ensure failed; previous model restored"
+                    if rolled_back
+                    else "Windows Lemonade runtime ensure failed; previous model restoration could not be proved"
+                ),
+                "rolled_back": rolled_back,
+            }
+            if rollback_errors:
+                payload["rollback_error"] = "; ".join(rollback_errors)
+            json_response(self, 500, payload)
+
+    def _do_model_activate(
+        self,
+        model_id: str,
+        *,
+        requested_context_length: int | None = None,
+        requested_tier: str | None = None,
+    ):
         """Inner activate logic — called with _model_activate_lock held."""
-        import time
+        env_path = INSTALL_DIR / ".env"
+        if not env_path.exists():
+            json_response(
+                self,
+                500,
+                {"error": f"Model activation requires the persisted environment: {env_path}"},
+            )
+            return
+        try:
+            persisted_env = load_env(env_path)
+        except (OSError, UnicodeError) as exc:
+            logger.exception("Model activation could not read persisted mode")
+            json_response(self, 500, {"error": f"Model activation failed: {exc}"})
+            return
+        effective_mode, configured_mode = _model_activation_modes(persisted_env)
+        mode_denial = _model_activation_mode_denial(effective_mode, configured_mode)
+        if mode_denial is not None:
+            json_response(
+                self,
+                409,
+                {
+                    **mode_denial,
+                    "mode": configured_mode,
+                    "requestedModelId": model_id,
+                    "activeModelId": (
+                        persisted_env.get("LLM_MODEL")
+                        or persisted_env.get("GGUF_FILE")
+                        or None
+                    ),
+                },
+            )
+            return
 
         def local_gguf_model_from_id(raw_model_id: str) -> dict | None:
             models_dir = INSTALL_DIR / "data" / "models"
@@ -3487,7 +10063,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 
             env_values = load_env(INSTALL_DIR / ".env")
             context_length = 32768
-            for key in ("MAX_CONTEXT", "CTX_SIZE"):
+            for key in ("CTX_SIZE", "MAX_CONTEXT"):
                 try:
                     value = int(env_values.get(key) or 0)
                 except (TypeError, ValueError):
@@ -3501,23 +10077,33 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "id": llm_model_name,
                 "gguf_file": gguf_file,
                 "llm_model_name": llm_model_name,
+                "size_mb": max(
+                    1,
+                    (target.stat().st_size + (1024 * 1024) - 1)
+                    // (1024 * 1024),
+                ),
                 "context_length": context_length,
                 "runtime_profiles": [],
                 "local": True,
             }
 
         # Look up model in library
-        library_path = INSTALL_DIR / "config" / "model-library.json"
         model = None
-        if library_path.exists():
-            try:
-                lib = json.loads(library_path.read_text(encoding="utf-8"))
-                for m in lib.get("models", []):
-                    if m.get("id") == model_id:
-                        model = m
-                        break
-            except (json.JSONDecodeError, OSError):
-                pass
+        model_from_catalog = False
+        try:
+            library = _load_model_library_records()
+        except RuntimeError as exc:
+            json_response(
+                self,
+                500,
+                {"error": f"Model library is unavailable or malformed: {exc}"},
+            )
+            return
+        for entry in library:
+            if entry.get("id") == model_id:
+                model = entry
+                model_from_catalog = True
+                break
         if model is None:
             model = local_gguf_model_from_id(model_id)
             if model is None:
@@ -3526,7 +10112,19 @@ class AgentHandler(BaseHTTPRequestHandler):
 
         gguf_file = model.get("gguf_file", "")
         llm_model_name = model.get("llm_model_name", model_id)
-        context_length = model.get("context_length", 32768)
+        if not _valid_gguf_filename(gguf_file):
+            json_response(self, 400, {"error": "Model has an invalid GGUF filename"})
+            return
+        if not _valid_local_model_name(llm_model_name):
+            json_response(self, 400, {"error": "Model has an invalid local runtime identity"})
+            return
+        try:
+            catalog_context_length = int(model.get("context_length") or 32768)
+        except (TypeError, ValueError):
+            catalog_context_length = 32768
+        context_length = catalog_context_length
+        if requested_context_length is not None:
+            context_length = requested_context_length
         llama_server_image = model.get("llama_server_image")
 
         # Verify GGUF exists on disk (with path traversal protection)
@@ -3538,114 +10136,595 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not _model_file_ready(target):
             json_response(self, 400, {"error": f"Model file not downloaded or empty: {gguf_file}"})
             return
+        if model_from_catalog:
+            activation_manifest = _model_download_manifest(model)
+            if activation_manifest is None:
+                json_response(
+                    self,
+                    500,
+                    {"error": f"Model catalog integrity manifest is invalid: {model_id}"},
+                )
+                return
+            manifest_valid, integrity_error = _verify_model_manifest(
+                models_dir,
+                activation_manifest,
+            )
+            if not manifest_valid:
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            f"Model artifacts failed catalog verification: {integrity_error}"
+                        )
+                    },
+                )
+                return
 
-        env_path = INSTALL_DIR / ".env"
+        tier_context_limit: int | None = None
+        if requested_tier is not None:
+            try:
+                tier_contract = _resolve_requested_tier_contract(requested_tier, persisted_env)
+            except RuntimeError as exc:
+                json_response(self, 500, {"error": f"Tier validation failed: {exc}"})
+                return
+            expected_gguf = str(tier_contract.get("GGUF_FILE") or "")
+            if expected_gguf.casefold() != str(gguf_file).casefold():
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            f"Tier {requested_tier} resolves to {expected_gguf}, "
+                            f"not {gguf_file}"
+                        ),
+                        "code": "tier_model_mismatch",
+                    },
+                )
+                return
+            expected_model = str(tier_contract.get("LLM_MODEL") or "")
+            if expected_model and expected_model.casefold() != str(llm_model_name).casefold():
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            f"Tier {requested_tier} resolves to model {expected_model}, "
+                            f"not {llm_model_name}"
+                        ),
+                        "code": "tier_model_mismatch",
+                    },
+                )
+                return
+            tier_context_limit = int(tier_contract["MAX_CONTEXT"])
+            if requested_context_length is not None and requested_context_length > tier_context_limit:
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            f"Requested context {requested_context_length} exceeds tier "
+                            f"{requested_tier} limit {tier_context_limit}"
+                        ),
+                        "code": "tier_context_mismatch",
+                    },
+                )
+                return
+            context_length = min(context_length, tier_context_limit)
+
         models_ini = INSTALL_DIR / "config" / "llama-server" / "models.ini"
         lemonade_yaml = INSTALL_DIR / "config" / "litellm" / "lemonade.yaml"
+        litellm_local_yaml = INSTALL_DIR / "config" / "litellm" / "local.yaml"
+        litellm_switchboard_yaml = INSTALL_DIR / "config" / "litellm" / "switchboard.yaml"
+        model_router_endpoints = INSTALL_DIR / "config" / "model-router" / "endpoints.json"
+        activation_receipt = INSTALL_DIR / "data" / "model-activation-receipt.json"
         hermes_live_config = INSTALL_DIR / "data" / "hermes" / "config.yaml"
         hermes_template_config = INSTALL_DIR / "extensions" / "services" / "hermes" / "cli-config.yaml.template"
 
         # Hoisted so the outer except's rollback can reference them safely.
         # None means the snapshot was not captured, so rollback must skip it.
-        env_backup: str | None = None
-        ini_backup: str | None = None
-        lemonade_backup = None
-        hermes_backups: dict[Path, str] = {}
+        env_snapshot: dict | None = None
+        ini_snapshot: dict | None = None
+        lemonade_snapshot: dict | None = None
+        litellm_local_snapshot: dict | None = None
+        litellm_switchboard_snapshot: dict | None = None
+        model_router_endpoints_snapshot: dict | None = None
+        activation_receipt_snapshot: dict | None = None
+        hermes_live_snapshot: dict | None = None
+        hermes_template_snapshot: dict | None = None
+        opencode_snapshot: dict | None = None
+        perplexica_snapshot: dict | None = None
+        container_states: dict[str, dict[str, bool]] = {}
+        opencode_runtime_state: dict | None = None
         committed = False
+        mutation_started = False
+        rollback_attempted = False
+        runtime_restart_strategy: str | None = None
+        opencode_restarted = False
+        opencode_config_mutated = False
+        litellm_restart_attempted = False
+        hermes_config_mutated = False
+        hermes_restart_attempted = False
+        openclaw_recreate_attempted = False
+        perplexica_mutated = False
+        pixel_reconcile_attempted = False
+        pixel_status = "not_installed"
+        apple_llama_bin: Path | None = None
+        apple_llama_log: Path | None = None
+        apple_pid_file: Path | None = None
+        switchboard_run: dict | None = None
+        final_runtime_proof: dict[str, object] | None = None
+        gpu_assignment_plan: dict | None = None
+        previous_pixel_context: int | None = None
 
         def restore_backups():
-            if env_backup is not None:
-                env_path.write_text(env_backup, encoding="utf-8")
-            if ini_backup is not None:
-                models_ini.write_text(ini_backup, encoding="utf-8")
-            if lemonade_backup is not None:
-                lemonade_yaml.write_text(lemonade_backup, encoding="utf-8")
-            for hermes_path, hermes_text in hermes_backups.items():
-                hermes_path.write_text(hermes_text, encoding="utf-8")
+            if env_snapshot is not None:
+                _restore_bound_env_file(env_path, env_snapshot)
+            if ini_snapshot is not None:
+                _restore_text_file(models_ini, ini_snapshot)
+            if lemonade_snapshot is not None:
+                _restore_text_file(lemonade_yaml, lemonade_snapshot)
+            if litellm_local_snapshot is not None:
+                _restore_text_file(litellm_local_yaml, litellm_local_snapshot)
+            if litellm_switchboard_snapshot is not None:
+                _restore_text_file(litellm_switchboard_yaml, litellm_switchboard_snapshot)
+            if model_router_endpoints_snapshot is not None:
+                _restore_text_file(model_router_endpoints, model_router_endpoints_snapshot)
+            if activation_receipt_snapshot is not None:
+                _restore_text_file(activation_receipt, activation_receipt_snapshot)
+            if hermes_template_snapshot is not None:
+                _restore_text_file(hermes_template_config, hermes_template_snapshot)
+            if hermes_live_snapshot and hermes_live_snapshot.get("source") == "deferred_absent":
+                pass  # No snapshot of these private bytes exists; never remove or restore them.
+            elif hermes_live_snapshot and hermes_live_snapshot.get("exists"):
+                if hermes_live_snapshot.get("source") == "host":
+                    _restore_text_file(hermes_live_config, hermes_live_snapshot)
+                else:
+                    _write_hermes_live_config(
+                        hermes_live_config,
+                        str(hermes_live_snapshot.get("text") or ""),
+                        hermes_live_snapshot.get("source"),
+                    )
+            elif hermes_live_snapshot is not None and hermes_live_snapshot.get("exists") is False:
+                _remove_hermes_live_config(hermes_live_config)
+            if opencode_snapshot is not None:
+                _restore_opencode_config(opencode_snapshot)
+
+        def restore_previous_runtime():
+            rollback_env = load_env(env_path)
+            if runtime_restart_strategy == "windows-lemonade":
+                _restart_windows_lemonade(rollback_env)
+            elif runtime_restart_strategy == "windows-native-llama":
+                _restart_windows_native_llama_server(env_path, rollback_env)
+            elif runtime_restart_strategy == "macos-native-llama":
+                if not all((apple_llama_bin, apple_llama_log, apple_pid_file)):
+                    raise RuntimeError("macOS native llama rollback paths are unavailable")
+                _restart_macos_native_llama_server(
+                    env_path,
+                    apple_llama_bin,
+                    apple_llama_log,
+                    apple_pid_file,
+                )
+            elif runtime_restart_strategy == "container-llama":
+                _recreate_llama_server(
+                    rollback_env,
+                    override_image=str(rollback_env.get("LLAMA_SERVER_IMAGE") or ""),
+                )
+            elif runtime_restart_strategy == "compose-llama":
+                _compose_restart_llama_server(rollback_env)
+            elif runtime_restart_strategy is not None:
+                raise RuntimeError(
+                    f"Unknown model activation restart strategy: {runtime_restart_strategy}"
+                )
+
+        def rollback_and_prove() -> tuple[bool, str]:
+            """Restore config/runtime/dependents and prove the prior route."""
+            nonlocal rollback_attempted
+            rollback_attempted = True
+            try:
+                restore_backups()
+                rollback_env = load_env(env_path)
+                previous_gguf = str(rollback_env.get("GGUF_FILE") or "")
+                previous_model = str(
+                    rollback_env.get("LLM_MODEL")
+                    or _local_model_name_from_gguf(previous_gguf)
+                )
+                previous_windows_native = _is_windows_host_llama_server(rollback_env)
+                previous_hermes_model = previous_gguf
+                if not previous_windows_native and _uses_lemonade_runtime(rollback_env):
+                    previous_hermes_model = str(
+                        rollback_env.get("LEMONADE_MODEL")
+                        or f"extra.{previous_gguf}"
+                    )
+                try:
+                    previous_context = int(
+                        rollback_env.get("MAX_CONTEXT")
+                        or rollback_env.get("CTX_SIZE")
+                        or 32768
+                    )
+                except (TypeError, ValueError):
+                    previous_context = 32768
+                previous_base_url = rollback_env.get("HERMES_LLM_BASE_URL") or (
+                    "http://litellm:4000/v1"
+                    if _is_windows_host_lemonade(rollback_env)
+                    else None
+                )
+
+                # The captured Hermes file can already be stale relative to the
+                # persisted model-of-record. Restoring that byte-for-byte would
+                # leave rollback split-brained and make the proof impossible.
+                # Canonicalize both persisted Hermes inputs to the restored env
+                # before restarting it, then prove the running route below.
+                if (
+                    (hermes_restart_attempted or hermes_config_mutated)
+                    and hermes_live_snapshot
+                    and hermes_live_snapshot.get("exists")
+                    and hermes_live_snapshot.get("source") != "deferred_absent"
+                ):
+                    restored_live = _capture_hermes_live_config(hermes_live_config)
+                    repaired_live, repaired = _patch_hermes_config_text(
+                        str(restored_live.get("text") or ""),
+                        previous_hermes_model,
+                        base_url=previous_base_url,
+                        context_length=previous_context,
+                        max_tokens=0,
+                    )
+                    if repaired:
+                        _write_hermes_live_config(
+                            hermes_live_config,
+                            repaired_live,
+                            restored_live.get("source"),
+                            restored_live.get("mode"),
+                        )
+                    if not _hermes_config_matches(
+                        repaired_live,
+                        previous_hermes_model,
+                        previous_base_url,
+                        previous_context,
+                    ):
+                        raise RuntimeError(
+                            "Hermes rollback config could not be rebound to the previous model route"
+                        )
+                    if hermes_template_snapshot and hermes_template_snapshot.get("exists"):
+                        repaired_template, template_changed = _patch_hermes_config_text(
+                            str(hermes_template_snapshot.get("text") or ""),
+                            previous_hermes_model,
+                            base_url=previous_base_url,
+                            context_length=previous_context,
+                            max_tokens=0,
+                        )
+                        if template_changed:
+                            _atomic_write_text(hermes_template_config, repaired_template)
+
+                restore_previous_runtime()
+                litellm_restarted = False
+                if litellm_restart_attempted:
+                    litellm_restarted = _restore_container_state(
+                        "ods-litellm",
+                        container_states["ods-litellm"],
+                        recreate=True,
+                    )
+                hermes_restarted = False
+                if hermes_restart_attempted or hermes_config_mutated:
+                    hermes_restarted = _restore_container_state(
+                        "ods-hermes",
+                        container_states["ods-hermes"],
+                        recreate=True,
+                    )
+                openclaw_recreated = False
+                if openclaw_recreate_attempted:
+                    openclaw_recreated = _restore_container_state(
+                        "ods-openclaw",
+                        container_states["ods-openclaw"],
+                        recreate=True,
+                    )
+                if perplexica_mutated and perplexica_snapshot is not None:
+                    _restore_perplexica_config(perplexica_snapshot)
+                if opencode_config_mutated and opencode_runtime_state and opencode_runtime_state.get("active"):
+                    if not _restart_managed_opencode(opencode_runtime_state):
+                        raise RuntimeError("managed OpenCode disappeared during rollback")
+                if hermes_restarted and hermes_live_snapshot and hermes_live_snapshot.get("exists"):
+                    _wait_for_container_health("ods-hermes")
+                    _verify_running_hermes_route(
+                        previous_hermes_model,
+                        previous_base_url,
+                        previous_context,
+                    )
+                if not previous_gguf:
+                    raise RuntimeError("previous GGUF identity is empty")
+                if not _wait_for_model_readiness(
+                    rollback_env,
+                    model_id=previous_model,
+                    gguf_file=previous_gguf,
+                    llm_model_name=previous_model,
+                    lemonade_model_id=str(rollback_env.get("LEMONADE_MODEL") or ""),
+                ):
+                    raise RuntimeError(
+                        f"previous model {previous_gguf} did not pass identity and completion readiness"
+                    )
+                if litellm_restarted:
+                    _wait_for_container_health("ods-litellm")
+                    _verify_litellm_route(rollback_env)
+                if openclaw_recreated:
+                    _verify_openclaw_model_env(previous_hermes_model)
+                    _wait_for_container_health("ods-openclaw")
+                if pixel_reconcile_attempted:
+                    if previous_pixel_context is None:
+                        raise RuntimeError(
+                            "the previous managed Pixel context was not captured"
+                        )
+                    previous_reasoning = _pixel_model_reasoning_capable(
+                        previous_model,
+                        rollback_env,
+                    )
+                    restored_pixel = _reconcile_ods_managed_pixel_model(
+                        previous_hermes_model,
+                        previous_pixel_context,
+                        max_tokens=_pixel_max_tokens_for_context(previous_pixel_context),
+                        reasoning=previous_reasoning,
+                    )
+                    if restored_pixel != "reconciled":
+                        raise RuntimeError(
+                            "the previous managed Pixel model route disappeared during rollback"
+                        )
+                return True, ""
+            except Exception as rollback_exc:
+                logger.exception("Failed to prove previous model route during rollback")
+                return False, str(rollback_exc)
 
         try:
             # Read current env BEFORE modification — needed for gpu_backend guard
             env_pre = load_env(env_path)
+            try:
+                captured_pixel_context = int(
+                    env_pre.get("MAX_CONTEXT")
+                    or env_pre.get("CTX_SIZE")
+                    or 0
+                )
+            except (TypeError, ValueError):
+                captured_pixel_context = 0
+            if captured_pixel_context >= 4096:
+                previous_pixel_context = captured_pixel_context
+            managed_pixel_identity = _ods_managed_pixel_identity()
+            if managed_pixel_identity is not None and previous_pixel_context is None:
+                raise RuntimeError(
+                    "The current ODS-managed Pixel route requires a valid "
+                    "MAX_CONTEXT or CTX_SIZE of at least 4096 before model activation"
+                )
             gpu_backend = env_pre.get("GPU_BACKEND", "nvidia")
             windows_host_lemonade = _is_windows_host_lemonade(env_pre)
+            windows_lemonade_managed = _windows_lemonade_is_managed(env_pre)
+            windows_native_llama = _is_windows_host_llama_server(env_pre)
+            lemonade_runtime = _uses_lemonade_runtime(env_pre)
+            same_lemonade_target = _runtime_model_identity_matches(
+                env_pre.get("GGUF_FILE"),
+                gguf_file=gguf_file,
+            )
+            lemonade_model_id = ""
             windows_lemonade_already_serving = False
-            if windows_host_lemonade and env_pre.get("GGUF_FILE") == gguf_file:
+            if windows_host_lemonade and same_lemonade_target:
                 lemonade_port = env_pre.get("AMD_INFERENCE_PORT", "8080") or "8080"
-                windows_lemonade_already_serving = _lemonade_completion_ready(
-                    "127.0.0.1", lemonade_port, gguf_file,
+                lemonade_model_id = _resolve_lemonade_model_id(
+                    env_pre,
+                    gguf_file,
+                    host="127.0.0.1",
+                    port=str(lemonade_port),
                 )
+                windows_lemonade_already_serving = _lemonade_completion_ready(
+                    "127.0.0.1",
+                    str(lemonade_port),
+                    gguf_file,
+                    lemonade_model_id,
+                )
+                if (
+                    windows_lemonade_already_serving
+                    and requested_context_length is not None
+                ):
+                    running_context = _query_lemonade_runtime_context_length(
+                        env_pre,
+                        expected_gguf_file=gguf_file,
+                        expected_model_id=lemonade_model_id,
+                    )
+                    windows_lemonade_already_serving = (
+                        running_context == requested_context_length
+                    )
                 if windows_lemonade_already_serving:
                     logger.info(
                         "Windows Lemonade is already serving %s; refreshing configs "
                         "without restarting native Lemonade",
                         gguf_file,
                     )
+            if lemonade_runtime and not lemonade_model_id:
+                # Keep the persisted route non-empty while a Lemonade activation
+                # is still proving readiness. A slow or interrupted restore must
+                # never strand dependents with LEMONADE_MODEL=.
+                lemonade_model_id = _resolve_lemonade_model_id(env_pre, gguf_file)
             runtime_profile = _select_runtime_profile(model, env_pre)
+            logger.info(
+                "Model activation runtime profile for %s: %s",
+                model_id,
+                runtime_profile.get("id") if runtime_profile else "none",
+            )
             runtime_env = {}
+            profile_context_length: int | None = None
             if runtime_profile:
-                try:
-                    context_length = int(runtime_profile.get("context_length") or context_length)
-                except (TypeError, ValueError):
-                    pass
+                if requested_context_length is None:
+                    try:
+                        profile_context_length = int(
+                            runtime_profile.get("context_length") or context_length
+                        )
+                        context_length = profile_context_length
+                    except (TypeError, ValueError):
+                        profile_context_length = None
                 llama_server_image = runtime_profile.get("llama_server_image") or llama_server_image
                 runtime_env = runtime_profile.get("env") if isinstance(runtime_profile.get("env"), dict) else {}
+            recommended_context = _recommended_activation_context(model_id, model, env_pre)
+            if (
+                requested_context_length is None
+                and profile_context_length is None
+                and recommended_context is not None
+            ):
+                context_length = recommended_context
+            if requested_context_length is not None:
+                context_length = requested_context_length
+            if tier_context_limit is not None:
+                context_length = min(int(context_length), tier_context_limit)
+            if (
+                managed_pixel_identity is not None
+                and int(context_length) < _MIN_MANAGED_PIXEL_CONTEXT
+            ):
+                json_response(
+                    self,
+                    400,
+                    {
+                        "error": (
+                            "ODS-managed Pixel requires a model context of at least "
+                            f"{_MIN_MANAGED_PIXEL_CONTEXT} tokens; no model state was changed"
+                        ),
+                        "code": "pixel_context_too_small",
+                    },
+                )
+                return
 
-            def _context_from_env_key(key: str) -> int:
-                try:
-                    return int(env_pre.get(key) or 0)
-                except (TypeError, ValueError):
-                    return 0
-
-            hermes_context_floor = max(_context_from_env_key("MAX_CONTEXT"), _context_from_env_key("CTX_SIZE"))
-            try:
-                hermes_live_exists_for_context = hermes_live_config.exists()
-            except PermissionError:
-                hermes_live_exists_for_context = False
-            if hermes_context_floor > context_length and hermes_live_exists_for_context:
-                # A Hermes-enabled install may intentionally raise llama.cpp's
-                # context above the catalog/profile value. Do not let dashboard
-                # model activation silently lower Hermes back under its own
-                # 64K minimum.
-                context_length = hermes_context_floor
-
-            # Save rollback snapshot
-            env_backup = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-            ini_backup = models_ini.read_text(encoding="utf-8") if models_ini.exists() else ""
-            lemonade_backup = lemonade_yaml.read_text(encoding="utf-8") if lemonade_yaml.exists() else None
-            # Hermes's live config dir is created by the container at first
-            # boot with UID 10000 / mode 0700, so the host-agent (running as
-            # the host user) cannot read or write data/hermes/config.yaml.
-            # That's expected — patching the model name there is a courtesy
-            # so the next Hermes restart picks up the new model. If we can't
-            # read it, skip the backup/patch and continue. bootstrap-upgrade.sh
-            # already treats this as non-fatal (line ~640) — mirror it here.
-            for hermes_path in (hermes_live_config, hermes_template_config):
-                try:
-                    if hermes_path.exists():
-                        hermes_backups[hermes_path] = hermes_path.read_text(encoding="utf-8")
-                except PermissionError:
-                    logger.warning(
-                        "Hermes config %s not readable by host-agent (likely owned by "
-                        "container UID); skipping backup. Patch attempt will also skip; "
-                        "operator can manually edit the live config and then "
-                        "`docker restart ods-hermes` to pick up the new model.",
-                        hermes_path,
+            if gpu_backend == "apple":
+                apple_pid_file = INSTALL_DIR / "data" / ".llama-server.pid"
+                apple_llama_bin = INSTALL_DIR / "bin" / "llama-server"
+                apple_llama_log = INSTALL_DIR / "data" / "llama-server.log"
+                if not apple_llama_bin.is_file():
+                    raise RuntimeError(
+                        "llama-server binary not found - re-run installer"
                     )
 
+            if (
+                platform.system() == "Linux"
+                and str(gpu_backend).lower() == "nvidia"
+                and not windows_native_llama
+            ):
+                gpu_assignment_plan = _plan_nvidia_model_gpu_assignment(
+                    env_pre,
+                    model,
+                    target,
+                    context_length=context_length,
+                    runtime_profile=runtime_profile,
+                )
+            elif (
+                platform.system() == "Linux"
+                and str(gpu_backend).lower() == "amd"
+                and not windows_native_llama
+            ):
+                gpu_assignment_plan = _plan_amd_model_gpu_assignment(
+                    env_pre,
+                    model,
+                    target,
+                    context_length=context_length,
+                    runtime_profile=runtime_profile,
+                )
+
+            # Capture every mutable file and service state before the first write.
+            env_snapshot = _snapshot_text_file(env_path)
+            # A malformed install can leave models.ini as a directory; repair it
+            # before snapshotting so activation heals rather than refusing.
+            if models_ini.is_dir():
+                shutil.rmtree(models_ini)
+            ini_snapshot = _snapshot_text_file(models_ini)
+            lemonade_snapshot = _snapshot_text_file(lemonade_yaml)
+            litellm_local_snapshot = _snapshot_text_file(litellm_local_yaml)
+            litellm_switchboard_snapshot = _snapshot_text_file(litellm_switchboard_yaml)
+            model_router_endpoints_snapshot = _snapshot_text_file(model_router_endpoints)
+            activation_receipt_snapshot = _snapshot_text_file(activation_receipt)
+            # Persisted Hermes state is commonly UID-10000-owned. Capture it
+            # through the running container when host permissions deny access;
+            # activation must never claim success with an unpatched live route.
+            hermes_live_snapshot = _capture_hermes_live_config(hermes_live_config)
+            hermes_template_snapshot = _snapshot_text_file(hermes_template_config)
+            opencode_snapshot = _capture_opencode_config()
+            if opencode_snapshot is not None:
+                opencode_runtime_state = _capture_managed_opencode_state()
+            container_states = {
+                name: _capture_container_state(name)
+                for name in (
+                    "ods-litellm",
+                    "ods-hermes",
+                    "ods-openclaw",
+                    "ods-perplexica",
+                )
+            }
+            perplexica_snapshot = _capture_perplexica_config(
+                env_pre,
+                container_states["ods-perplexica"],
+            )
+            active_litellm_consumers = [
+                name
+                for name in ("ods-hermes", "ods-openclaw", "ods-perplexica")
+                if container_states[name]["running"]
+            ]
+            if (
+                opencode_runtime_state
+                and opencode_runtime_state.get("active")
+                and lemonade_runtime
+                and not windows_host_lemonade
+            ):
+                active_litellm_consumers.append("OpenCode")
+            if (
+                lemonade_runtime
+                and active_litellm_consumers
+                and not container_states["ods-litellm"]["running"]
+            ):
+                raise RuntimeError(
+                    "Active Lemonade consumers require LiteLLM, but ods-litellm is "
+                    f"stopped: {', '.join(active_litellm_consumers)}"
+                )
+
+            # Fail before the first write if a config changed while the other
+            # transaction snapshots and runtime states were being captured.
+            for path, snapshot in (
+                (env_path, env_snapshot),
+                (models_ini, ini_snapshot),
+                (lemonade_yaml, lemonade_snapshot),
+                (litellm_local_yaml, litellm_local_snapshot),
+                (litellm_switchboard_yaml, litellm_switchboard_snapshot),
+                (model_router_endpoints, model_router_endpoints_snapshot),
+                (hermes_template_config, hermes_template_snapshot),
+            ):
+                _assert_text_file_matches_snapshot(path, snapshot)
+            if hermes_live_snapshot.get("source") == "host":
+                _assert_text_file_matches_snapshot(
+                    hermes_live_config,
+                    hermes_live_snapshot,
+                )
+            elif hermes_live_snapshot.get("source") == "deferred_absent":
+                if _container_exists("ods-hermes"):
+                    raise RuntimeError("Hermes appeared while its private config update was deferred")
+            if opencode_snapshot is not None:
+                for path, snapshot in opencode_snapshot["files"].items():
+                    _assert_text_file_matches_snapshot(path, snapshot)
+
             # Update .env
+            mutation_started = True
             if env_path.exists():
-                lines = env_path.read_text(encoding="utf-8").splitlines()
+                lines = str(env_snapshot.get("text") or "").splitlines()
                 updates = {
                     "GGUF_FILE": gguf_file,
+                    "GGUF_URL": str(model.get("gguf_url") or ""),
+                    "GGUF_SHA256": str(model.get("gguf_sha256") or ""),
                     "LLM_MODEL": llm_model_name,
+                    "LLM_MODEL_SIZE_MB": str(_model_weight_size_mb(model, target)),
                     "CTX_SIZE": str(context_length),
                     "MAX_CONTEXT": str(context_length),
                     "MODEL_RUNTIME_PROFILE": runtime_profile.get("id", "") if runtime_profile else "",
                     "MODEL_RUNTIME_PROFILE_LABEL": runtime_profile.get("label", "") if runtime_profile else "",
                     "MODEL_RUNTIME_PROFILE_SOURCE": runtime_profile.get("source_url", "") if runtime_profile else "",
+                    "MODEL_SELECTION_SOURCE": "dashboard",
                 }
+                if gpu_assignment_plan:
+                    updates.update(gpu_assignment_plan["env_updates"])
+                if requested_tier:
+                    updates["TIER"] = requested_tier
+                if lemonade_runtime:
+                    updates["LEMONADE_MODEL"] = lemonade_model_id
                 runtime_keys = {
                     "LLAMA_PARALLEL",
+                    "LLAMA_SERVER_MEMORY_LIMIT",
                     "LLAMA_ARG_FLASH_ATTN",
                     "LLAMA_ARG_CACHE_TYPE_K",
                     "LLAMA_ARG_CACHE_TYPE_V",
@@ -3672,8 +10751,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                     "LLAMA_ARG_CHECKPOINT_EVERY_N_TOKENS",
                     "LLAMA_ARG_SPEC_TYPE",
                     "LLAMA_ARG_SPEC_DRAFT_N_MAX",
-                    "LLAMA_SERVER_IMAGE",
                 }
+                if gpu_assignment_plan:
+                    remove_keys.update(gpu_assignment_plan.get("env_removals") or [])
                 remove_keys.difference_update(updates)
                 # Only update LLAMA_SERVER_IMAGE on Docker backends.
                 # macOS runs llama-server natively (no Docker image to pull).
@@ -3684,7 +10764,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 for line in lines:
                     key = line.split("=", 1)[0] if "=" in line and not line.startswith("#") else None
                     if key and key in updates:
-                        new_lines.append(f"{key}={updates[key]}")
+                        new_lines.append(_env_assignment(key, str(updates[key])))
                         seen.add(key)
                     elif key and key in remove_keys:
                         continue
@@ -3692,52 +10772,39 @@ class AgentHandler(BaseHTTPRequestHandler):
                         new_lines.append(line)
                 for key, val in updates.items():
                     if key not in seen:
-                        new_lines.append(f"{key}={val}")
-                env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                        new_lines.append(_env_assignment(key, str(val)))
+                _write_bound_env_text(env_path, "\n".join(new_lines) + "\n")
 
             # Update models.ini
             models_ini.parent.mkdir(parents=True, exist_ok=True)
-            models_ini.write_text(
+            _atomic_write_text(
+                models_ini,
                 f"[{llm_model_name}]\n"
                 f"filename = {gguf_file}\n"
                 f"load-on-startup = true\n"
                 f"n-ctx = {context_length}\n",
-                encoding="utf-8",
             )
 
-            # Regenerate LiteLLM lemonade config so it routes to the new model.
-            # Only written on AMD installs where lemonade.yaml exists.
-            if lemonade_yaml.exists():
-                _write_lemonade_config(INSTALL_DIR, gguf_file)
+            # Switchboard runtime adapter (PR 2A): the non-Lemonade container
+            # llama paths stage+verify through one reconciler sequence. All
+            # other strategies keep their inline flow until PR 2B/2C.
+            switchboard_adapter = None
+            switchboard_capabilities = {
+                "chat": True,
+                "tools": bool(model.get("tools")),
+                "vision": bool(model.get("vision")),
+                "agentViable": _model_agent_viable(model, int(context_length)),
+            }
 
-            hermes_model_name = f"extra.{gguf_file}" if gpu_backend == "amd" else gguf_file
-            try:
-                hermes_live_exists = hermes_live_config.exists()
-            except PermissionError:
-                hermes_live_exists = None
-            hermes_base_url = "http://litellm:4000/v1" if windows_host_lemonade else None
-            hermes_live_patched = _patch_hermes_model_config(
-                hermes_live_config,
-                hermes_model_name,
-                base_url=hermes_base_url,
-                context_length=context_length,
-            )
-            hermes_template_patched = _patch_hermes_model_config(
-                hermes_template_config,
-                hermes_model_name,
-                base_url=hermes_base_url,
-                context_length=context_length,
-            )
-            # Restart Hermes only when its persisted live config changed, or
-            # when no persisted config exists and a patched template can seed
-            # the next start. If live config is container-owned and unreadable,
-            # restarting would keep the old persisted model, so skip it.
-            hermes_patched = hermes_live_patched or (hermes_template_patched and hermes_live_exists is False)
-            if hermes_template_patched and not hermes_patched:
-                logger.warning(
-                    "Patched Hermes template but not the live config; skipping "
-                    "ods-hermes restart because it would keep using the old "
-                    "persisted config until an operator edits data/hermes/config.yaml."
+            def _sb_wait_ready(_env, _gguf, _ctx, lemonade_model_id=""):
+                return _wait_for_model_readiness(
+                    _env,
+                    model_id=model_id,
+                    gguf_file=_gguf,
+                    llm_model_name=llm_model_name,
+                    lemonade_model_id=lemonade_model_id,
+                    return_proof=True,
+                    require_exact_context=requested_context_length is not None,
                 )
 
             # Restart llama-server with the new model.
@@ -3752,184 +10819,478 @@ class AgentHandler(BaseHTTPRequestHandler):
             _in_container = bool(os.environ.get("ODS_HOST_INSTALL_DIR"))
 
             if windows_host_lemonade:
-                if not windows_lemonade_already_serving:
+                if windows_lemonade_managed and not windows_lemonade_already_serving:
+                    runtime_restart_strategy = "windows-lemonade"
                     _restart_windows_lemonade(env)
+                elif not windows_lemonade_managed:
+                    logger.info(
+                        "Using externally managed Windows Lemonade without process restart"
+                    )
+            elif windows_native_llama:
+                runtime_restart_strategy = "windows-native-llama"
+                if _switchboard_adapters is not None:
+                    switchboard_adapter = _switchboard_adapters.NativeLlamaAdapter(
+                        restart=lambda _e: _restart_windows_native_llama_server(
+                            env_path, _e
+                        ),
+                        wait_ready=_sb_wait_ready,
+                        expected_gguf=gguf_file,
+                        context_length=int(context_length),
+                        capabilities=switchboard_capabilities,
+                    )
+                else:
+                    _restart_windows_native_llama_server(env_path, env)
             elif gpu_backend == "apple":
                 # macOS: manage native llama-server process via PID file
-                pid_file = INSTALL_DIR / "data" / ".llama-server.pid"
-                llama_bin = INSTALL_DIR / "bin" / "llama-server"
-                llama_log = INSTALL_DIR / "data" / "llama-server.log"
+                if not all((apple_llama_bin, apple_llama_log, apple_pid_file)):
+                    raise RuntimeError("macOS native runtime preflight state is unavailable")
 
-                if not llama_bin.exists():
-                    restore_backups()
-                    json_response(self, 500, {"error": "llama-server binary not found — re-run installer"})
-                    return
-
-                # Stop existing native process
-                if pid_file.exists():
-                    try:
-                        old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                        # Verify PID is llama-server before killing (prevent PID reuse accidents)
-                        try:
-                            ps_result = subprocess.run(
-                                ["ps", "-p", str(old_pid), "-o", "comm="],
-                                capture_output=True, text=True, timeout=5,
-                            )
-                            if "llama" not in ps_result.stdout.lower():
-                                raise OSError("PID is not llama-server")
-                        except (subprocess.TimeoutExpired, OSError):
-                            pid_file.unlink(missing_ok=True)
-                            raise OSError("stale PID")
-                        os.kill(old_pid, signal.SIGTERM)
-                        for _ in range(20):
-                            try:
-                                os.kill(old_pid, 0)
-                                time.sleep(0.5)
-                            except OSError:
-                                break
-                        else:
-                            os.kill(old_pid, signal.SIGKILL)
-                    except (ValueError, OSError):
-                        pass
-                    pid_file.unlink(missing_ok=True)
-
-                # Re-launch native llama-server with new model
-                _launch_native_llama_server(env_path, llama_bin, llama_log, pid_file)
-            elif _in_container:
-                override_image = llama_server_image or ("ghcr.io/ggml-org/llama.cpp:server-cuda-b9014" if gpu_backend == "nvidia" else "")
-                _recreate_llama_server(env, override_image=override_image)
-            else:
-                _compose_restart_llama_server(env)
-
-            # Health check (up to 5 min)
-            # Use container name on docker network (localhost is the agent
-            # container when running containerized, not the llama-server).
-            # Determine health check URL based on where the agent runs:
-            # - Inside a container (ODS_HOST_INSTALL_DIR set): use docker
-            #   network name + internal port 8080
-            # - On the host (native systemd or macOS): use 127.0.0.1 + OLLAMA_PORT.
-            #   (Use 127.0.0.1, not localhost — localhost resolves to ::1 on
-            #   IPv6-enabled hosts but Docker binds to 127.0.0.1 only.)
-            if windows_host_lemonade:
-                llama_host = "127.0.0.1"
-                llama_port = env.get("AMD_INFERENCE_PORT", "8080")
-            elif os.environ.get("ODS_HOST_INSTALL_DIR"):
-                llama_host = "ods-llama-server"
-                llama_port = "8080"
-            else:
-                llama_host = "127.0.0.1"
-                llama_port = env.get("OLLAMA_PORT", "8080")
-            health_path = "/api/v1/health" if gpu_backend == "amd" else "/health"
-            health_url = f"http://{llama_host}:{llama_port}{health_path}"
-            logger.info("Waiting for llama-server health at %s", health_url)
-            healthy = False
-            warmup_sent = False
-            time.sleep(5)  # Give container time to start
-            for attempt in range(60):
-                try:
-                    result = subprocess.run(
-                        ["curl", "-s", "--max-time", "5", health_url],
-                        capture_output=True, text=True, timeout=10,
+                runtime_restart_strategy = "macos-native-llama"
+                if _switchboard_adapters is not None:
+                    switchboard_adapter = _switchboard_adapters.NativeLlamaAdapter(
+                        restart=lambda _e: _restart_macos_native_llama_server(
+                            env_path,
+                            apple_llama_bin,
+                            apple_llama_log,
+                            apple_pid_file,
+                        ),
+                        wait_ready=_sb_wait_ready,
+                        expected_gguf=gguf_file,
+                        context_length=int(context_length),
+                        capabilities=switchboard_capabilities,
                     )
-                    body = result.stdout.strip()
-                    if gpu_backend == "amd":
-                        # Lemonade returns {"status":"ok","model_loaded":null}
-                        # before a model is loaded — must verify model_loaded
-                        # is non-null.  Mirrors bootstrap-upgrade.sh:330.
-                        if _check_lemonade_health(body):
-                            healthy = True
-                        elif body:
-                            # Send warm-up request every 3rd attempt (~15s)
-                            # to trigger on-demand model loading.
-                            if not warmup_sent or attempt % 3 == 0:
-                                warmup_sent = _send_lemonade_warmup(
-                                    llama_host, llama_port, gguf_file, attempt,
-                                )
-                            if attempt % 6 == 0:
-                                logger.info(
-                                    "Lemonade healthy but no model loaded (attempt %d)",
-                                    attempt + 1,
-                                )
-                    else:
-                        # llama.cpp: 200 with "ok" means model is loaded
-                        if '"ok"' in body:
-                            healthy = True
-                        elif attempt % 6 == 0:
-                            logger.info("Health check attempt %d: %s", attempt + 1, body[:100])
-                    if healthy:
-                        logger.info("llama-server healthy after %d attempts", attempt + 1)
-                        break
-                except subprocess.TimeoutExpired:
-                    if attempt % 6 == 0:
-                        logger.info("Health check attempt %d: timeout", attempt + 1)
-                time.sleep(5)
+                else:
+                    _restart_macos_native_llama_server(
+                        env_path,
+                        apple_llama_bin,
+                        apple_llama_log,
+                        apple_pid_file,
+                    )
+            elif _in_container:
+                override_image = (
+                    llama_server_image
+                    or env.get("LLAMA_SERVER_IMAGE")
+                    or (
+                        "ghcr.io/ggml-org/llama.cpp:server-cuda-b9014"
+                        if gpu_backend == "nvidia"
+                        else ""
+                    )
+                )
+                runtime_restart_strategy = "container-llama"
+                if _switchboard_adapters is not None and not lemonade_runtime:
+                    _sb_override = override_image
+                    switchboard_adapter = _switchboard_adapters.ContainerLlamaAdapter(
+                        restart=lambda _e, _img=_sb_override: _recreate_llama_server(
+                            _e, override_image=_img
+                        ),
+                        wait_ready=_sb_wait_ready,
+                        expected_gguf=gguf_file,
+                        context_length=int(context_length),
+                        capabilities=switchboard_capabilities,
+                    )
+                else:
+                    _recreate_llama_server(env, override_image=override_image)
+            else:
+                runtime_restart_strategy = "compose-llama"
+                if _switchboard_adapters is not None and not lemonade_runtime:
+                    switchboard_adapter = _switchboard_adapters.ContainerLlamaAdapter(
+                        restart=_compose_restart_llama_server,
+                        wait_ready=_sb_wait_ready,
+                        expected_gguf=gguf_file,
+                        context_length=int(context_length),
+                        capabilities=switchboard_capabilities,
+                    )
+                else:
+                    _compose_restart_llama_server(env)
+
+            if lemonade_runtime:
+                lemonade_base_url = _lemonade_runtime_base_url(env)
+                lemonade_model_id = _resolve_lemonade_model_id(
+                    env,
+                    gguf_file,
+                    base_url=lemonade_base_url,
+                )
+                if not lemonade_model_id:
+                    raise RuntimeError(
+                        f"Could not resolve Lemonade model ID for {gguf_file}"
+                    )
+                if _switchboard_adapters is not None:
+                    switchboard_adapter = _switchboard_adapters.LemonadeAdapter(
+                        wait_ready=_sb_wait_ready,
+                        expected_gguf=gguf_file,
+                        context_length=int(context_length),
+                        lemonade_model_id=lemonade_model_id,
+                        capabilities=switchboard_capabilities,
+                    )
+
+            hermes_model_name = (
+                gguf_file
+                if windows_native_llama
+                else lemonade_model_id if lemonade_runtime else gguf_file
+            )
+            hermes_base_url = env_pre.get("HERMES_LLM_BASE_URL") or (
+                "http://litellm:4000/v1" if windows_host_lemonade else None
+            )
+
+            if switchboard_adapter is not None:
+                switchboard_run = _switchboard_reconciler.run_runtime_activation(
+                    switchboard_adapter, env
+                )
+                healthy = bool(switchboard_run["ok"])
+                if not healthy:
+                    logger.error(
+                        "switchboard runtime activation failed at %s: %s",
+                        switchboard_run.get("phase"),
+                        switchboard_run.get("detail"),
+                    )
+                    if switchboard_run.get("phase") == "stage":
+                        raise RuntimeError(
+                            str(switchboard_run.get("detail") or "runtime stage failed")
+                        )
+            else:
+                runtime_identity = _wait_for_model_readiness(
+                    env,
+                    model_id=model_id,
+                    gguf_file=gguf_file,
+                    llm_model_name=llm_model_name,
+                    lemonade_model_id=lemonade_model_id,
+                    return_identity=True,
+                    require_exact_context=requested_context_length is not None,
+                )
+                healthy = bool(runtime_identity)
 
             if healthy:
-                # Regenerate lemonade.yaml if active.  Lemonade requires the
-                # exact model ID (extra.<GGUF_FILE>) — a wildcard doesn't work.
-                # Mirrors bootstrap-upgrade.sh lines 364-384.
-                ods_mode = env.get("ODS_MODE", "local")
-                if ods_mode == "lemonade":
-                    _write_lemonade_config(INSTALL_DIR, gguf_file)
+                if lemonade_runtime:
+                    _upsert_env_value(env_path, "LEMONADE_MODEL", lemonade_model_id)
+                    env["LEMONADE_MODEL"] = lemonade_model_id
+                    if lemonade_yaml.exists() or env.get("ODS_MODE") == "lemonade":
+                        _write_lemonade_config(
+                            INSTALL_DIR,
+                            gguf_file,
+                            lemonade_model_id,
+                        )
 
-                # Restart dependent services so they pick up the new model
-                dependent_services = ["ods-litellm"]
+                if windows_native_llama:
+                    _write_windows_native_litellm_config(INSTALL_DIR, gguf_file, env)
+
+                _render_model_router_runtime_configs(
+                    INSTALL_DIR,
+                    env,
+                    model=llm_model_name,
+                    gguf_file=gguf_file,
+                    lemonade_model_id=lemonade_model_id,
+                    context_length=int(context_length),
+                )
+
+                hermes_live_exists = bool(
+                    hermes_live_snapshot and hermes_live_snapshot.get("exists")
+                    and hermes_live_snapshot.get("source") != "deferred_absent"
+                )
+                hermes_live_patched = False
+                hermes_live_verified = False
+                if hermes_live_exists:
+                    patched_live, hermes_live_patched = _patch_hermes_config_text(
+                        str(hermes_live_snapshot.get("text") or ""),
+                        hermes_model_name,
+                        base_url=hermes_base_url,
+                        context_length=context_length,
+                    )
+                    if hermes_live_patched:
+                        _write_hermes_live_config(
+                            hermes_live_config,
+                            patched_live,
+                            hermes_live_snapshot.get("source"),
+                            hermes_live_snapshot.get("mode"),
+                        )
+                    verified_live = _capture_hermes_live_config(hermes_live_config)
+                    hermes_live_verified = _hermes_config_matches(
+                        str(verified_live.get("text") or ""),
+                        hermes_model_name,
+                        hermes_base_url,
+                        int(context_length),
+                    )
+                    if not hermes_live_verified:
+                        raise RuntimeError(
+                            "Hermes persisted model route could not be verified"
+                        )
+                hermes_template_patched = _patch_hermes_model_config(
+                    hermes_template_config,
+                    hermes_model_name,
+                    base_url=hermes_base_url,
+                    context_length=context_length,
+                )
+                # A missing live file can be seeded from the patched template
+                # on the next Hermes start. An existing file was verified above.
+                hermes_patched = hermes_live_patched or (
+                    hermes_template_patched and not hermes_live_exists
+                )
+                hermes_config_mutated = hermes_live_patched or hermes_template_patched
+
+                if opencode_snapshot is not None:
+                    opencode_model_id = (
+                        lemonade_model_id
+                        if windows_host_lemonade
+                        else gguf_file if windows_native_llama else llm_model_name
+                    )
+                    opencode_config_mutated = True
+                    _update_opencode_config(
+                        env,
+                        opencode_snapshot,
+                        opencode_model_id,
+                        int(context_length),
+                        display_name=llm_model_name,
+                    )
+
+                # Recreate bind-configured dependents so Docker Desktop cannot
+                # retain stale inodes after the atomic config replacements.
+                litellm_restart_attempted = container_states["ods-litellm"]["running"]
+                litellm_restarted = _restart_existing_container(
+                    "ods-litellm",
+                    container_states["ods-litellm"],
+                    recreate=True,
+                )
+                if litellm_restarted:
+                    # Recreated LiteLLM images can spend tens of seconds in
+                    # dependency import/startup before accepting HTTP. Wait on
+                    # the bounded health contract first so fast connection
+                    # refusals cannot exhaust the completion probe and roll
+                    # back an otherwise healthy model swap.
+                    _wait_for_container_health("ods-litellm")
+                    _verify_litellm_route(env)
                 if hermes_patched:
-                    dependent_services.append("ods-hermes")
-                for svc in dependent_services:
-                    subprocess.run(["docker", "restart", svc],
-                                   capture_output=True, timeout=60)
+                    hermes_restart_attempted = container_states["ods-hermes"]["running"]
+                if hermes_patched and _restart_existing_container(
+                    "ods-hermes",
+                    container_states["ods-hermes"],
+                    recreate=True,
+                ):
+                    _wait_for_container_health("ods-hermes")
+                    _verify_running_hermes_route(
+                        hermes_model_name,
+                        hermes_base_url,
+                        int(context_length),
+                    )
+                openclaw_recreate_attempted = container_states["ods-openclaw"]["running"]
+                openclaw_recreated = _recreate_openclaw_if_present(
+                    container_states["ods-openclaw"]
+                )
+                if perplexica_snapshot is not None:
+                    perplexica_mutated = True
+                    _update_perplexica_model(
+                        env,
+                        perplexica_snapshot,
+                        gguf_file=gguf_file,
+                        lemonade_model_id=lemonade_model_id,
+                    )
+                if openclaw_recreated:
+                    _verify_openclaw_model_env(hermes_model_name)
+                    _wait_for_container_health("ods-openclaw")
+                if opencode_snapshot is not None and opencode_runtime_state is not None:
+                    opencode_restarted = _restart_managed_opencode(opencode_runtime_state)
+
+                final_runtime_proof = _wait_for_model_readiness(
+                    env,
+                    model_id=model_id,
+                    gguf_file=gguf_file,
+                    llm_model_name=llm_model_name,
+                    lemonade_model_id=lemonade_model_id,
+                    attempts=6,
+                    initial_delay=0,
+                    interval=5,
+                    return_proof=True,
+                    require_exact_context=requested_context_length is not None,
+                )
+                if not final_runtime_proof:
+                    raise RuntimeError(
+                        "Final runtime proof failed for activated model "
+                        f"{gguf_file}; rolling back to previous model"
+                    )
+                pixel_runtime_identity = str(
+                    final_runtime_proof.get("identity") or ""
+                )
+                if not _valid_pixel_model_name(pixel_runtime_identity):
+                    raise RuntimeError(
+                        "Final runtime proof returned an invalid Pixel model identity; "
+                        "rolling back to the previous model"
+                    )
+                pixel_reconcile_attempted = True
+                pixel_status = _reconcile_ods_managed_pixel_model(
+                    pixel_runtime_identity,
+                    int(context_length),
+                    max_tokens=_pixel_max_tokens_for_context(int(context_length)),
+                    reasoning=_pixel_model_reasoning_capable(
+                        str(llm_model_name),
+                        env,
+                    ),
+                )
+                if pixel_status == "not_installed":
+                    pixel_reconcile_attempted = False
+                consumers = {
+                    "open-webui": "dynamic_route",
+                    "dashboard": "live_env",
+                    "litellm": (
+                        "restarted"
+                        if litellm_restarted
+                        else "stopped"
+                        if container_states["ods-litellm"]["exists"]
+                        else "not_installed"
+                    ),
+                    "hermes": (
+                        "deferred_absent"
+                        if hermes_live_snapshot.get("source") == "deferred_absent"
+                        else "restarted"
+                        if hermes_restart_attempted
+                        else "updated_for_next_start"
+                        if hermes_config_mutated
+                        else "unchanged"
+                    ),
+                    "openclaw": (
+                        "recreated"
+                        if openclaw_recreated
+                        else "stopped"
+                        if container_states["ods-openclaw"]["exists"]
+                        else "host_gateway_reconciled"
+                        if pixel_status == "reconciled"
+                        else "not_installed"
+                    ),
+                    "opencode": (
+                        "restarted"
+                        if opencode_restarted
+                        else "updated_for_next_start"
+                        if opencode_config_mutated
+                        else "not_installed"
+                    ),
+                    "perplexica": (
+                        "updated"
+                        if perplexica_mutated
+                        else "stopped"
+                        if container_states["ods-perplexica"]["exists"]
+                        else "not_installed"
+                    ),
+                    "pixel": pixel_status,
+                }
+                _atomic_write_json(
+                    activation_receipt,
+                    {
+                        "schema": "ods.model-activation-receipt.v1",
+                        "status": "complete",
+                        "modelId": str(model_id),
+                        "llmModel": str(llm_model_name),
+                        "ggufFile": str(gguf_file),
+                        "runtimeModelId": str(final_runtime_proof.get("identity") or ""),
+                        "contextLength": int(final_runtime_proof.get("contextLength") or context_length),
+                        "contextVerified": final_runtime_proof.get("contextVerified") is True,
+                        "gpuAssignment": (
+                            {
+                                "changed": True,
+                                "previousGpus": gpu_assignment_plan["previous_gpus"],
+                                "activeGpus": gpu_assignment_plan["planned_gpus"],
+                                "requiredMiB": gpu_assignment_plan["required_mb"],
+                                "assignedMiB": gpu_assignment_plan["planned_capacity_mb"],
+                                "splitMode": gpu_assignment_plan["split_mode"],
+                                "tensorSplit": gpu_assignment_plan["tensor_split"],
+                            }
+                            if gpu_assignment_plan
+                            else {"changed": False}
+                        ),
+                        "consumers": consumers,
+                        "verifiedAt": str(final_runtime_proof.get("verifiedAt") or _iso_now()),
+                    },
+                )
                 committed = True  # system state is committed before the response write
-                json_response(self, 200, {"status": "activated", "model_id": model_id})
+                if (
+                    _switchboard_state is not None
+                    and final_runtime_proof
+                    and final_runtime_proof.get("contextVerified") is True
+                ):
+                    # Observe mode: record the proven route after the existing
+                    # transaction committed. Failures are logged, never fatal,
+                    # and never alter activation behavior.
+                    try:
+                        verified_runtime_identity = str(
+                            final_runtime_proof.get("identity") or ""
+                        )
+                        verified_context_length = int(
+                            final_runtime_proof.get("contextLength") or 0
+                        )
+                        verified_capabilities = (
+                            (switchboard_run or {}).get("capabilities") or {}
+                        )
+                        _switchboard_state.record_verified_route(
+                            INSTALL_DIR / "data" / "model-state.json",
+                            catalog_id=str(model_id),
+                            runtime_model_id=verified_runtime_identity,
+                            backend_kind=(
+                                "lemonade" if lemonade_model_id else "llama-server"
+                            ),
+                            endpoint_id=(
+                                "lemonade-default"
+                                if lemonade_model_id
+                                else "llama-server-default"
+                            ),
+                            native_route=(lemonade_model_id or None),
+                            context_length=verified_context_length,
+                            capabilities=verified_capabilities,
+                            proof_identity=verified_runtime_identity,
+                        )
+                    except Exception as exc:
+                        logger.warning("switchboard state record failed: %s", exc)
+                elif _switchboard_state is not None:
+                    logger.info(
+                        "switchboard verified-state publication deferred for runtime %s",
+                        "lemonade" if lemonade_model_id else runtime_restart_strategy,
+                    )
+                json_response(
+                    self,
+                    200,
+                    {
+                        "status": "activated",
+                        "model_id": model_id,
+                        "llm_model": llm_model_name,
+                        "gguf_file": gguf_file,
+                        "tier": requested_tier,
+                        "context_length": int(context_length),
+                        "gpu_assignment_changed": bool(gpu_assignment_plan),
+                        "consumers": consumers,
+                    },
+                )
             else:
-                # Rollback
                 logger.warning("Model activation failed — rolling back")
-                restore_backups()
-                rollback_env = load_env(env_path)
-                rollback_windows_host_lemonade = _is_windows_host_lemonade(rollback_env)
-                if rollback_windows_host_lemonade:
-                    _restart_windows_lemonade(rollback_env)
-                elif gpu_backend == "apple":
-                    # Stop newly launched native process, re-launch with old params
-                    if pid_file.exists():
-                        try:
-                            new_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                            try:
-                                ps_result = subprocess.run(
-                                    ["ps", "-p", str(new_pid), "-o", "comm="],
-                                    capture_output=True, text=True, timeout=5,
-                                )
-                                if "llama" not in ps_result.stdout.lower():
-                                    raise OSError("PID is not llama-server")
-                            except (subprocess.TimeoutExpired, OSError):
-                                pid_file.unlink(missing_ok=True)
-                                raise OSError("stale PID")
-                            os.kill(new_pid, signal.SIGTERM)
-                            for _ in range(20):
-                                try:
-                                    os.kill(new_pid, 0)
-                                    time.sleep(0.5)
-                                except OSError:
-                                    break
-                            else:
-                                os.kill(new_pid, signal.SIGKILL)
-                        except (ValueError, OSError):
-                            pass
-                        pid_file.unlink(missing_ok=True)
-                    _launch_native_llama_server(env_path, llama_bin, llama_log, pid_file)
-                elif _in_container:
-                    _recreate_llama_server(rollback_env)
-                else:
-                    _compose_restart_llama_server(rollback_env)
-                json_response(self, 500, {"error": "Health check failed — rolled back to previous model", "rolled_back": True})
+                rolled_back, rollback_error = rollback_and_prove()
+                error = (
+                    "Health check failed — rolled back to previous model"
+                    if rolled_back
+                    else (
+                        "Health check failed; previous model restoration could not be proved: "
+                        f"{rollback_error}"
+                    )
+                )
+                payload = {"error": error, "rolled_back": rolled_back}
+                if switchboard_run and not switchboard_run.get("ok"):
+                    payload["failure_phase"] = switchboard_run.get("phase")
+                    payload["failure_detail"] = switchboard_run.get("detail")
+                json_response(
+                    self,
+                    500,
+                    payload,
+                )
 
         except Exception as exc:
-            if not committed:
-                try:
-                    restore_backups()
-                except OSError:
-                    logger.exception("Rollback write failed during model-activate failure handling")
-            json_response(self, 500, {"error": f"Model activation failed: {exc}"})
+            rolled_back = False
+            rollback_error = ""
+            if not committed and mutation_started and not rollback_attempted:
+                rolled_back, rollback_error = rollback_and_prove()
+            logger.exception("Model activation failed")
+            error = f"Model activation failed: {exc}"
+            if rollback_error:
+                error += f"; rollback could not be proved: {rollback_error}"
+            payload = {"error": error}
+            if mutation_started:
+                payload["rolled_back"] = rolled_back
+            if switchboard_run and not switchboard_run.get("ok"):
+                payload["failure_phase"] = switchboard_run.get("phase")
+                payload["failure_detail"] = switchboard_run.get("detail")
+            json_response(self, 500, payload)
 
     def _handle_model_delete(self):
         """Delete a downloaded GGUF model file."""
@@ -3940,76 +11301,1049 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
 
         gguf_file = body.get("gguf_file", "")
-        if not gguf_file:
+        if not isinstance(gguf_file, str) or not gguf_file:
             json_response(self, 400, {"error": "gguf_file is required"})
             return
 
         models_dir = INSTALL_DIR / "data" / "models"
-        target = (models_dir / gguf_file).resolve()
-
-        # Path traversal prevention
-        if not target.is_relative_to(models_dir.resolve()):
+        target = _safe_model_artifact_path(models_dir, gguf_file)
+        if target is None:
             json_response(self, 400, {"error": "Invalid file path"})
             return
 
-        if not target.exists():
-            json_response(self, 404, {"error": f"File not found: {gguf_file}"})
-            return
-
-        # Refuse to delete the active model
-        env = load_env(INSTALL_DIR / ".env")
-        if env.get("GGUF_FILE", "") == gguf_file:
-            json_response(self, 409, {"error": "Cannot delete the currently active model"})
+        acquired, active = _begin_model_lifecycle("model_delete", gguf_file)
+        if not acquired:
+            json_response(
+                self,
+                409,
+                _model_lifecycle_conflict("model deletion", active),
+            )
             return
 
         try:
-            # For split models, delete all part files
-            library_path = INSTALL_DIR / "config" / "model-library.json"
+            if not target.exists():
+                json_response(self, 404, {"error": f"File not found: {gguf_file}"})
+                return
             parts_to_delete = [target]
-            if library_path.exists():
-                try:
-                    lib = json.loads(library_path.read_text(encoding="utf-8"))
-                    for m in lib.get("models", []):
-                        if m.get("gguf_file") == gguf_file and m.get("gguf_parts"):
-                            parts_to_delete = []
-                            for p in m["gguf_parts"]:
-                                pf = (models_dir / p["file"]).resolve()
-                                if pf.is_relative_to(models_dir.resolve()) and pf.exists():
-                                    parts_to_delete.append(pf)
-                            break
-                except (json.JSONDecodeError, OSError):
-                    pass
+            try:
+                library = _load_model_library_records()
+            except RuntimeError:
+                library = []
+            for entry in library:
+                if entry.get("gguf_file") == gguf_file and entry.get("gguf_parts"):
+                    parts_to_delete = []
+                    for part in entry["gguf_parts"]:
+                        part_file = _safe_model_artifact_path(models_dir, part.get("file"))
+                        if part_file is not None and part_file.exists():
+                            parts_to_delete.append(part_file)
+                    break
+
+            deleted_names = {path.name for path in parts_to_delete}
+            deleted_names.add(gguf_file)
+            env = load_env(INSTALL_DIR / ".env")
+            if str(env.get("GGUF_FILE") or "") in deleted_names:
+                json_response(
+                    self,
+                    409,
+                    {"error": "Cannot delete the currently active model"},
+                )
+                return
+            live_active = _live_runtime_has_model(env, gguf_file)
+            if live_active is True:
+                json_response(
+                    self,
+                    409,
+                    {"error": "Cannot delete a model still active in the live runtime"},
+                )
+                return
+            if live_active is None:
+                json_response(
+                    self,
+                    503,
+                    {
+                        "error": (
+                            "Cannot prove the model is inactive because live runtime identity "
+                            "is unavailable"
+                        )
+                    },
+                )
+                return
 
             for pf in parts_to_delete:
                 pf.unlink()
+
+            status_path = INSTALL_DIR / "data" / "model-download-status.json"
+            if status_path.exists():
+                try:
+                    status_data = json.loads(status_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    status_path.unlink(missing_ok=True)
+                else:
+                    status_model = _download_status_model_token(status_data.get("model"))
+                    if status_model in deleted_names:
+                        _write_model_status(status_path, "idle", "", 0, 0)
             json_response(self, 200, {"status": "deleted", "gguf_file": gguf_file})
         except OSError as exc:
             json_response(self, 500, {"error": f"Failed to delete: {exc}"})
+        finally:
+            _end_model_lifecycle("model_delete")
 
 
-def _check_lemonade_health(body: str) -> bool:
+def _runtime_model_identity_tokens(value: object) -> set[str]:
+    """Return exact, known runtime aliases for one model identity value."""
+    if not isinstance(value, str):
+        return set()
+    raw = value.strip()
+    if not raw:
+        return set()
+
+    variants = {raw}
+    lowered = raw.casefold()
+    for prefix in ("extra.", "user."):
+        if lowered.startswith(prefix):
+            variants.add(raw[len(prefix):])
+
+    tokens = set()
+    for variant in variants:
+        normalized = variant.strip().replace("\\", "/").rstrip("/")
+        if not normalized:
+            continue
+        basename = normalized.rsplit("/", 1)[-1]
+        for candidate in (normalized, basename):
+            folded = candidate.casefold()
+            tokens.add(folded)
+            if folded.endswith(".gguf"):
+                tokens.add(folded[:-5])
+    return tokens
+
+
+def _runtime_model_identity_matches(
+    value: object,
+    *,
+    model_id: str = "",
+    gguf_file: str = "",
+    llm_model_name: str = "",
+) -> bool:
+    """Match a runtime identity to exact supported aliases, never substrings."""
+    actual = _runtime_model_identity_tokens(value)
+    if not actual:
+        return False
+    expected = set()
+    for candidate in (model_id, gguf_file, llm_model_name):
+        expected.update(_runtime_model_identity_tokens(candidate))
+    return bool(expected and actual.intersection(expected))
+
+
+def _normalized_lemonade_base_url(value: object) -> str:
+    """Return a credential-free HTTP(S) Lemonade origin or an empty string."""
+    raw = str(value or "").strip().rstrip("/")
+    for suffix in ("/api/v1", "/v1", "/api"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)].rstrip("/")
+            break
+    try:
+        parsed = urlparse(raw)
+        if (
+            parsed.scheme.casefold() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return ""
+        # External Lemonade is an origin, not an arbitrary URL prefix.
+        if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+            return ""
+        # Accessing .port also validates malformed and out-of-range ports.
+        _ = parsed.port
+    except ValueError:
+        return ""
+    return raw
+
+
+def _lemonade_runtime_base_url(env: dict) -> str:
+    """Return the exact Lemonade origin reachable from the host agent."""
+    if _external_lemonade_runtime(env):
+        # An external runtime has no safe implicit destination. Never fall
+        # through to a co-resident managed service when its origin is absent
+        # or invalid: that could verify and publish the wrong model route.
+        return _normalized_lemonade_base_url(env.get("LEMONADE_BASE_URL"))
+    location = str(env.get("AMD_INFERENCE_LOCATION") or "").lower()
+    if _is_windows_host_lemonade(env) or location == "host":
+        host = "127.0.0.1"
+        port = str(env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080")
+        return f"http://{host}:{port}"
+    if os.environ.get("ODS_HOST_INSTALL_DIR"):
+        return "http://ods-llama-server:8080"
+    return f"http://127.0.0.1:{str(env.get('OLLAMA_PORT') or '8080')}"
+
+
+def _lemonade_catalog_values(value: object):
+    """Yield string leaves from Lemonade checkpoint metadata."""
+    if isinstance(value, str):
+        if value.strip():
+            yield value
+    elif isinstance(value, dict):
+        for nested in value.values():
+            yield from _lemonade_catalog_values(nested)
+    elif isinstance(value, (list, tuple)):
+        for nested in value:
+            yield from _lemonade_catalog_values(nested)
+
+
+def _lemonade_catalog_model_id(body: str, gguf_file: str) -> str:
+    """Return the exact catalog ID whose ID/checkpoint matches ``gguf_file``."""
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return ""
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        candidates = [model_id]
+        candidates.extend(_lemonade_catalog_values(entry.get("checkpoint")))
+        candidates.extend(_lemonade_catalog_values(entry.get("checkpoints")))
+        for candidate in candidates:
+            normalized = candidate.strip().replace("\\", "/").rstrip("/")
+            leaf = normalized.rsplit("/", 1)[-1]
+            if ":" in leaf:
+                leaf = leaf.rsplit(":", 1)[-1]
+            if _runtime_model_identity_matches(candidate, gguf_file=gguf_file) or (
+                leaf != candidate
+                and _runtime_model_identity_matches(leaf, gguf_file=gguf_file)
+            ):
+                return model_id.strip()
+    return ""
+
+
+def _lemonade_uses_stem_ids(version: object) -> bool:
+    """Return whether ``version`` is Lemonade 10.7 or newer."""
+    match = re.search(r"\d+(?:\.\d+){1,3}", str(version or ""))
+    if not match:
+        return False
+    try:
+        parts = tuple(int(part) for part in match.group(0).split("."))
+    except ValueError:
+        return False
+    return (parts + (0, 0, 0, 0))[:4] >= (10, 7, 0, 0)
+
+
+def _resolve_lemonade_model_id(
+    env: dict,
+    gguf_file: str,
+    *,
+    host: str | None = None,
+    port: str | None = None,
+    base_url: str | None = None,
+) -> str:
+    """Resolve the exact request ID Lemonade assigned to a local GGUF.
+
+    Prefer the live model catalog, whose checkpoint metadata survives naming
+    changes. A persisted ID is a fallback only when it belongs to the requested
+    configured GGUF. Lemonade 10.7 changed
+    extra-directory IDs to filename stems, so the health version determines
+    the fallback when the catalog is not ready yet. An absent/older version
+    deliberately keeps the legacy Linux ``extra.<file>.gguf`` behavior.
+    """
+    normalized = str(gguf_file or "").strip().replace("\\", "/").rstrip("/")
+    filename = normalized.rsplit("/", 1)[-1]
+    if not filename:
+        return ""
+    stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+    persisted = str(env.get("LEMONADE_MODEL") or "").strip()
+    persisted_matches_target = bool(
+        persisted
+        and _runtime_model_identity_matches(
+            persisted,
+            gguf_file=filename,
+            llm_model_name=stem,
+        )
+    )
+    if base_url is None:
+        if host is not None and port is not None:
+            base_url = f"http://{host}:{port}"
+        else:
+            base_url = _lemonade_runtime_base_url(env)
+
+    version = ""
+    if not base_url:
+        if persisted_matches_target:
+            return persisted
+        return f"extra.{filename}"
+    for path, timeout in (("/api/v1/models", 5), ("/api/v1/health", 5)):
+        try:
+            result = subprocess.run(
+                [
+                    "curl", "-sf", "--max-time", str(timeout),
+                    f"{base_url}{path}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0:
+            continue
+        if path.endswith("/models"):
+            live_id = _lemonade_catalog_model_id(result.stdout, filename)
+            if live_id:
+                return live_id
+            continue
+        try:
+            health = json.loads(result.stdout or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(health, dict):
+            version = health.get("version") or ""
+
+    if persisted_matches_target:
+        return persisted
+    return stem if _lemonade_uses_stem_ids(version) else f"extra.{filename}"
+
+
+def _check_llama_model_identity(
+    body: str,
+    *,
+    model_id: str,
+    gguf_file: str,
+    llm_model_name: str,
+) -> bool:
+    """Return True only when llama.cpp reports the requested model loaded."""
+    return bool(
+        _llama_loaded_model_identity(
+            body,
+            model_id=model_id,
+            gguf_file=gguf_file,
+            llm_model_name=llm_model_name,
+        )
+    )
+
+
+def _llama_loaded_model_identity(
+    body: str,
+    *,
+    model_id: str,
+    gguf_file: str,
+    llm_model_name: str,
+) -> str:
+    """Return the concrete identity carried by llama.cpp's loaded-model row."""
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    models = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return ""
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        status = model.get("status")
+        if isinstance(status, dict):
+            status = status.get("value")
+        if status is not None and str(status).strip().casefold() != "loaded":
+            continue
+        if _runtime_model_identity_matches(
+            model.get("id"),
+            model_id=model_id,
+            gguf_file=gguf_file,
+            llm_model_name=llm_model_name,
+        ):
+            return str(model["id"]).strip()
+    return ""
+
+
+def _live_runtime_has_model(env: dict, gguf_file: str) -> bool | None:
+    """Return whether the live local runtime reports ``gguf_file`` active."""
+    if str(env.get("ODS_MODE") or "local").lower() == "cloud":
+        return False
+    gpu_backend = str(env.get("GPU_BACKEND") or "nvidia").lower()
+    windows_native_llama = _is_windows_host_llama_server(env)
+    is_lemonade = _uses_lemonade_runtime(env)
+    if is_lemonade:
+        runtime_base_url = _lemonade_runtime_base_url(env)
+        if not runtime_base_url:
+            return None
+    elif windows_native_llama:
+        host = "127.0.0.1"
+        port = str(env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080")
+    elif gpu_backend == "apple":
+        host = _native_llama_health_host(env)
+        port = str(env.get("ODS_NATIVE_LLAMA_PORT") or env.get("OLLAMA_PORT") or "8080")
+    elif os.environ.get("ODS_HOST_INSTALL_DIR"):
+        host = "ods-llama-server"
+        port = "8080"
+    else:
+        host = "127.0.0.1"
+        port = str(env.get("OLLAMA_PORT") or "8080")
+    url = (
+        f"{runtime_base_url}/api/v1/health"
+        if is_lemonade
+        else f"http://{host}:{port}/v1/models"
+    )
+    try:
+        result = subprocess.run(
+            ["curl", "-s", "--max-time", "5", url],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout or "{}")
+    except (json.JSONDecodeError, OSError, subprocess.TimeoutExpired):
+        return None
+    body = json.dumps(data)
+    if is_lemonade:
+        if not isinstance(data, dict) or "model_loaded" not in data:
+            return None
+        lemonade_model_id = _resolve_lemonade_model_id(
+            env,
+            gguf_file,
+            base_url=runtime_base_url,
+        )
+        return _check_lemonade_health(body, gguf_file, lemonade_model_id)
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        return None
+    local_name = _local_model_name_from_gguf(gguf_file)
+    return _check_llama_model_identity(
+        body,
+        model_id=local_name,
+        gguf_file=gguf_file,
+        llm_model_name=local_name,
+    )
+
+
+def _check_lemonade_health(
+    body: str,
+    expected_gguf_file: str | None = None,
+    expected_model_id: str = "",
+    expected_context: int | None = None,
+) -> bool:
     """Check if Lemonade health response indicates a model is loaded.
 
     Lemonade returns {"status": "ok", "model_loaded": null} when healthy
-    but no model is loaded yet.  Returns True only when model_loaded is
-    non-null.  Mirrors bootstrap-upgrade.sh line 330.
+    but no model is loaded yet. Activation callers pass expected_gguf_file so
+    success requires that exact target. The optional generic form still
+    requires a non-empty string identity; false and empty values are never
+    treated as a loaded model.
     """
+    return bool(
+        _lemonade_loaded_model_identity(
+            body,
+            expected_gguf_file=expected_gguf_file,
+            expected_model_id=expected_model_id,
+            expected_context=expected_context,
+        )
+    )
+
+
+def _lemonade_loaded_model_identity(
+    body: str,
+    expected_gguf_file: str | None = None,
+    expected_model_id: str = "",
+    expected_context: int | None = None,
+) -> str:
+    """Return the concrete identity carried by a valid Lemonade health row."""
     try:
         data = json.loads(body)
-        return data.get("model_loaded") is not None
+        if expected_gguf_file is not None or expected_model_id:
+            if not isinstance(data, dict) or str(data.get("status") or "").casefold() != "ok":
+                return ""
+            if not _runtime_model_identity_matches(
+                data.get("model_loaded"),
+                model_id=expected_model_id,
+                gguf_file=expected_gguf_file or "",
+            ):
+                return ""
+            if not _lemonade_loaded_context_is_sufficient(
+                data,
+                expected_gguf_file=expected_gguf_file or "",
+                expected_model_id=expected_model_id,
+                expected_context=expected_context,
+            ):
+                return ""
+            return str(data.get("model_loaded") or "").strip()
+        loaded = data.get("model_loaded")
+        return loaded.strip() if isinstance(loaded, str) else ""
+    except (AttributeError, json.JSONDecodeError, TypeError):
+        return ""
+
+
+def _positive_int(value: object) -> int | None:
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _recommended_activation_context(model_id: str, model: dict, env: dict) -> int | None:
+    """Return installer-persisted context when activating that recommendation."""
+    context = _positive_int(env.get("MODEL_RECOMMENDED_CONTEXT"))
+    if context is None:
+        return None
+
+    gguf_file = str(model.get("gguf_file") or "")
+    llm_model_name = str(model.get("llm_model_name") or model_id or "")
+    recommended_values = (
+        env.get("MODEL_RECOMMENDED_GGUF"),
+        env.get("MODEL_RECOMMENDED_MODEL"),
+    )
+    for value in recommended_values:
+        if _runtime_model_identity_matches(
+            value,
+            model_id=model_id,
+            gguf_file=gguf_file,
+            llm_model_name=llm_model_name,
+        ):
+            return context
+    return None
+
+
+def _model_agent_viable(model: dict, context_length: int) -> bool:
+    compatibility = model.get("app_compatibility")
+    if not isinstance(compatibility, dict):
+        compatibility = {}
+    viability = compatibility.get("agent_viability")
+    if not isinstance(viability, dict):
+        viability = {}
+    pixel_viability = compatibility.get("pixel_agent")
+    if not isinstance(pixel_viability, dict):
+        pixel_viability = {}
+    return (
+        int(context_length) >= 65536
+        and viability.get("status") != "not_agent_viable"
+        and pixel_viability.get("status") != "not_agent_viable"
+    )
+
+
+def _lemonade_version_at_least(value: object, major: int, minor: int) -> bool:
+    match = re.match(r"^\s*(\d+)\.(\d+)", str(value or ""))
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (major, minor)
+
+
+def _lemonade_loaded_context_is_sufficient(
+    data: dict,
+    *,
+    expected_gguf_file: str,
+    expected_model_id: str,
+    expected_context: int | None,
+) -> bool:
+    expected_context = _positive_int(expected_context)
+    if not expected_context:
+        return True
+    loaded = data.get("all_models_loaded")
+    if not isinstance(loaded, list):
+        return not _lemonade_version_at_least(data.get("version"), 10, 7)
+    loaded_entry = _lemonade_loaded_model_entry(
+        loaded,
+        expected_gguf_file=expected_gguf_file,
+        expected_model_id=expected_model_id,
+    )
+    if loaded_entry is None:
+        return False
+    recipe_options = loaded_entry.get("recipe_options")
+    if not isinstance(recipe_options, dict):
+        recipe_options = {}
+    actual_context = _positive_int(
+        recipe_options.get("ctx_size") or loaded_entry.get("ctx_size")
+    )
+    if actual_context is not None:
+        return actual_context >= expected_context
+    # Lemonade before 10.7 reports the exact loaded checkpoint but does not
+    # expose its context size. Preserve compatibility for those versions while
+    # requiring modern runtimes to carry the context proof they advertise.
+    return not _lemonade_version_at_least(data.get("version"), 10, 7)
+
+
+def _lemonade_loaded_model_entry(
+    loaded: list,
+    *,
+    expected_gguf_file: str,
+    expected_model_id: str,
+) -> dict | None:
+    """Return the exact loaded Lemonade row for the requested model."""
+    for entry in loaded:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            _runtime_model_identity_matches(
+                entry.get("model_name"),
+                model_id=expected_model_id,
+                gguf_file=expected_gguf_file,
+            )
+            or _runtime_model_identity_matches(
+                entry.get("checkpoint"),
+                model_id=expected_model_id,
+                gguf_file=expected_gguf_file,
+            )
+        ):
+            return entry
+    return None
+
+
+def _lemonade_loaded_context_length(
+    body_or_data: str | dict,
+    *,
+    expected_gguf_file: str,
+    expected_model_id: str,
+) -> int | None:
+    """Return the context reported for the matching loaded Lemonade model."""
+    try:
+        data = json.loads(body_or_data) if isinstance(body_or_data, str) else body_or_data
     except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    loaded = data.get("all_models_loaded")
+    if not isinstance(loaded, list):
+        return None
+    entry = _lemonade_loaded_model_entry(
+        loaded,
+        expected_gguf_file=expected_gguf_file,
+        expected_model_id=expected_model_id,
+    )
+    if entry is None:
+        return None
+    recipe_options = entry.get("recipe_options")
+    if not isinstance(recipe_options, dict):
+        recipe_options = {}
+    return _positive_int(recipe_options.get("ctx_size") or entry.get("ctx_size"))
+
+
+def _lemonade_loaded_checkpoint_identity(
+    body_or_data: str | dict,
+    *,
+    expected_gguf_file: str,
+    expected_model_id: str,
+) -> str:
+    """Return the exact health-bound checkpoint identity for a loaded alias."""
+    try:
+        data = json.loads(body_or_data) if isinstance(body_or_data, str) else body_or_data
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    loaded = data.get("all_models_loaded")
+    if not isinstance(loaded, list):
+        return ""
+    entry = _lemonade_loaded_model_entry(
+        loaded,
+        expected_gguf_file=expected_gguf_file,
+        expected_model_id=expected_model_id,
+    )
+    if entry is None:
+        return ""
+    checkpoint = entry.get("checkpoint")
+    if not isinstance(checkpoint, str) or not checkpoint.strip():
+        return ""
+    leaf = checkpoint.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    # Lemonade catalog checkpoints commonly use ``repo:model.gguf`` while a
+    # completion reports only ``model.gguf``. A Windows drive colon is no
+    # longer present after selecting the final normalized path segment.
+    if ":" in leaf:
+        leaf = leaf.rsplit(":", 1)[-1]
+    return leaf.strip()
+
+
+def _windows_lemonade_process_context_length(expected_gguf_file: str) -> int | None:
+    """Read the effective ctx-size from Lemonade's owned llama.cpp child."""
+    ps_env = os.environ.copy()
+    ps_env["ODS_EXPECTED_GGUF"] = Path(str(expected_gguf_file or "")).name
+    script = r'''
+$expected = [string]$env:ODS_EXPECTED_GGUF
+$matches = @(
+    Get-CimInstance Win32_Process -Filter "Name = 'llama-server.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.CommandLine -and
+            ([string]::IsNullOrWhiteSpace($expected) -or
+             $_.CommandLine.IndexOf($expected, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        } |
+        Sort-Object CreationDate -Descending
+)
+foreach ($proc in $matches) {
+    if ($proc.CommandLine -match '(?:^|\s)--ctx-size(?:=|\s+)(\d+)(?:\s|$)') {
+        Write-Output $Matches[1]
+        exit 0
+    }
+}
+exit 1
+'''
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=ps_env,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    lines = (result.stdout or "").strip().splitlines()
+    return _positive_int(lines[-1] if lines else None)
+
+
+def _query_lemonade_runtime_context_length(
+    env: dict,
+    *,
+    expected_gguf_file: str,
+    expected_model_id: str,
+) -> int | None:
+    base_url = _lemonade_runtime_base_url(env)
+    if not base_url:
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "curl",
+                "-s",
+                "--max-time",
+                "5",
+                f"{base_url}/api/v1/health",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            reported = _lemonade_loaded_context_length(
+                result.stdout,
+                expected_gguf_file=expected_gguf_file,
+                expected_model_id=expected_model_id,
+            )
+            if reported:
+                return reported
+    except subprocess.TimeoutExpired:
+        pass
+    if _is_windows_host_lemonade(env):
+        return _windows_lemonade_process_context_length(expected_gguf_file)
+    return None
+
+
+def _llama_runtime_context_length(host: str, port: str) -> int:
+    """Return llama.cpp's actual context from its /props endpoint."""
+    try:
+        result = subprocess.run(
+            ["curl", "-s", "--max-time", "5", f"http://{host}:{port}/props"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return 0
+        data = json.loads(result.stdout or "{}")
+        settings = data.get("default_generation_settings")
+        if not isinstance(settings, dict):
+            return 0
+        return _positive_int(settings.get("n_ctx")) or 0
+    except (json.JSONDecodeError, subprocess.TimeoutExpired, OSError, TypeError):
+        return 0
+
+
+def _runtime_context_matches_request(
+    runtime_context: int,
+    expected_context: int,
+    *,
+    require_exact: bool,
+    allow_llama_alignment_padding: bool,
+) -> bool:
+    """Validate a runtime context without rejecting llama.cpp slot alignment.
+
+    llama.cpp may round a requested slot upward to its next 256-cell boundary
+    (for example, 20,000 becomes 20,224). That bounded increase preserves the
+    requested capacity. A shortage, a full boundary or more of drift, or any
+    non-exact Lemonade result remains a verification failure.
+    """
+    if runtime_context < expected_context:
+        return False
+    if not require_exact or runtime_context == expected_context:
+        return True
+    return (
+        allow_llama_alignment_padding
+        and runtime_context - expected_context < 256
+    )
+
+
+def _completion_text(data: object, *, include_reasoning: bool = True) -> str:
+    """Extract bounded OpenAI-compatible assistant text from one response."""
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else choice.get("text")
+    if isinstance(content, str) and content.strip():
+        return content[:4096]
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        text = "".join(parts)
+        if text.strip():
+            return text[:4096]
+    if include_reasoning:
+        reasoning_content = (
+            message.get("reasoning_content")
+            if isinstance(message, dict)
+            else choice.get("reasoning_content")
+        )
+        if isinstance(reasoning_content, str):
+            return reasoning_content[:4096]
+    if isinstance(content, str):
+        return content[:4096]
+    return ""
+
+
+def _meaningful_completion(data: object, *, include_reasoning: bool = True) -> bool:
+    """Reject empty, punctuation-only, and pathological all-question output."""
+    text = _completion_text(data, include_reasoning=include_reasoning).strip()
+    if not text or not any(character.isalnum() for character in text):
+        return False
+    non_space = "".join(character for character in text if not character.isspace())
+    return bool(non_space) and set(non_space) != {"?"}
+
+
+def _chat_completion_ready(
+    host: str,
+    port: str,
+    model_name: str,
+    api_prefix: str = "/v1",
+    api_key: str = "",
+    *,
+    expected_model_id: str = "",
+    expected_gguf_file: str = "",
+    expected_llm_model_name: str = "",
+    base_url: str = "",
+    disable_thinking: bool = False,
+    require_visible_content: bool = False,
+) -> bool:
+    """Require a meaningful completion and, when requested, its model identity."""
+    prefix = "/" + api_prefix.strip("/")
+    origin = base_url.rstrip("/") if base_url else f"http://{host}:{port}"
+    url = f"{origin}{prefix}/chat/completions"
+    payload_body = {
+        "model": model_name,
+        "messages": [{
+            "role": "user",
+            "content": "Reply with the single word READY.",
+        }],
+        # A few reasoning-capable servers ignore enable_thinking. Leave enough
+        # room for them to reach visible output while still bounding the probe.
+        "max_tokens": 64,
+        "temperature": 0,
+    }
+    if disable_thinking:
+        payload_body["chat_template_kwargs"] = {"enable_thinking": False}
+    payload = json.dumps(payload_body)
+    try:
+        command = [
+            "curl", "-sf", "--max-time", "30", "--max-filesize", "65536",
+            "-X", "POST", url,
+            "-H", "Content-Type: application/json",
+        ]
+        header_input = None
+        if api_key:
+            # Keep credentials out of process listings. curl accepts a header
+            # stream through stdin, which also avoids a credential-bearing
+            # temporary file.
+            command.extend(["-H", "@-"])
+            header_input = f"Authorization: Bearer {api_key}\n"
+        command.extend(["-d", payload])
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            input=header_input,
+            timeout=35,
+        )
+        if result.returncode != 0:
+            return False
+        response = json.loads(result.stdout or "{}")
+        if not _meaningful_completion(
+            response,
+            include_reasoning=not require_visible_content,
+        ):
+            return False
+        if expected_model_id or expected_gguf_file or expected_llm_model_name:
+            if not isinstance(response, dict) or not _runtime_model_identity_matches(
+                response.get("model"),
+                model_id=expected_model_id,
+                gguf_file=expected_gguf_file,
+                llm_model_name=expected_llm_model_name,
+            ):
+                return False
+        return True
+    except (json.JSONDecodeError, subprocess.TimeoutExpired, OSError):
         return False
 
 
-def _send_lemonade_warmup(host: str, port: str, gguf_file: str, attempt: int) -> bool:
+def _native_llama_health_host(env: dict) -> str:
+    """Return a URL-safe host reachable through the native llama bind."""
+    bind_addr = str(env.get("BIND_ADDRESS") or "").strip() or "127.0.0.1"
+    if bind_addr == "0.0.0.0":
+        return "127.0.0.1"
+    if bind_addr == "::":
+        return "[::1]"
+    if ":" in bind_addr and not bind_addr.startswith("["):
+        return f"[{bind_addr}]"
+    return bind_addr
+
+
+def _require_macos_bridge_manager(env_path: Path) -> tuple[Path, Path]:
+    """Return installed bridge lifecycle files or fail before listener shutdown."""
+    candidates = (
+        (
+            INSTALL_DIR / "lib" / "constants.sh",
+            INSTALL_DIR / "lib" / "bridge-manager.sh",
+        ),
+        (
+            INSTALL_DIR / "installers" / "macos" / "lib" / "constants.sh",
+            INSTALL_DIR / "installers" / "macos" / "lib" / "bridge-manager.sh",
+        ),
+    )
+    for constants_path, manager_path in candidates:
+        if constants_path.is_file() and manager_path.is_file():
+            break
+    else:
+        expected = "; ".join(
+            f"{constants_path}, {manager_path}"
+            for constants_path, manager_path in candidates
+        )
+        raise RuntimeError(
+            "macOS bridge lifecycle files are missing from installed and source layouts: "
+            f"{expected}; re-run the installer"
+        )
+    if not env_path.is_file():
+        raise RuntimeError(f"macOS bridge configuration requires {env_path}")
+    return constants_path, manager_path
+
+
+def _configure_macos_llm_bridge(env_path: Path) -> None:
+    """Apply the installed shared macOS LLM bridge manager to current .env."""
+    constants_path, manager_path = _require_macos_bridge_manager(env_path)
+
+    bash = _find_usable_bash()
+    if not bash:
+        raise RuntimeError("A usable Bash executable is required for macOS bridge management")
+
+    bridge_adapter = r'''
+set -euo pipefail
+install_dir="$1"
+env_file="$2"
+constants_file="$3"
+bridge_manager_file="$4"
+export ODS_HOME="$install_dir"
+export ODS_SCRIPT_HINT="$install_dir"
+
+source "$constants_file"
+source "$bridge_manager_file"
+
+ai_err() { printf '%s\n' "$*" >&2; }
+ai_ok() { printf '%s\n' "$*" >&2; }
+
+read_env_value() {
+    local source_file="$1" key="$2"
+    awk -v key="$key" '
+        index($0, key "=") == 1 {
+            sub(/^[^=]*=/, "")
+            sub(/\r$/, "")
+            print
+            exit
+        }
+    ' "$source_file"
+}
+
+upsert_env_value() {
+    local target_file="$1" key="$2" value="$3" tmp_file
+    tmp_file="${target_file}.bridge.$$"
+    if ! cp -p "$target_file" "$tmp_file"; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    if ! awk -v key="$key" -v value="$value" '
+        BEGIN { found = 0 }
+        index($0, key "=") == 1 {
+            if (!found) {
+                print key "=" value
+                found = 1
+            }
+            next
+        }
+        { print }
+        END {
+            if (!found) print key "=" value
+        }
+    ' "$target_file" > "$tmp_file"; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    mv -f "$tmp_file" "$target_file"
+}
+
+macos_configure_llm_bridge_from_env "$env_file" "$install_dir"
+'''
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            bridge_adapter,
+            "ods-host-agent",
+            str(INSTALL_DIR),
+            str(env_path),
+            str(constants_path),
+            str(manager_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() or "no output"
+        raise RuntimeError(
+            f"macOS LLM bridge configuration failed (exit {result.returncode}): "
+            f"{detail[-1000:]}"
+        )
+
+
+def _send_lemonade_warmup(
+    host: str,
+    port: str,
+    model_id: str,
+    attempt: int,
+    *,
+    base_url: str = "",
+) -> bool:
     """Send a warm-up chat completion to trigger Lemonade on-demand model load.
 
-    Lemonade discovers models via --extra-models-dir but only loads them when
-    a request arrives for that model ID.  Returns True if the request was
-    accepted (model is loading).  Mirrors bootstrap-upgrade.sh lines 343-347.
+    Lemonade discovers models from its configured extra_models_dir but only
+    loads them when a request arrives for that model ID. Returns True if the
+    request was accepted (model is loading). Mirrors bootstrap-upgrade.sh.
     """
-    model_id = f"extra.{gguf_file}"
-    url = f"http://{host}:{port}/api/v1/chat/completions"
+    origin = base_url.rstrip("/") if base_url else f"http://{host}:{port}"
+    url = f"{origin}/api/v1/chat/completions"
     payload = json.dumps({
         "model": model_id,
         "messages": [{"role": "user", "content": "hello"}],
@@ -4030,28 +12364,229 @@ def _send_lemonade_warmup(host: str, port: str, gguf_file: str, attempt: int) ->
     return False
 
 
-def _lemonade_completion_ready(host: str, port: str, gguf_file: str) -> bool:
+def _lemonade_completion_ready(
+    host: str,
+    port: str,
+    gguf_file: str,
+    lemonade_model_id: str = "",
+    *,
+    base_url: str = "",
+) -> bool:
     """Return True when Lemonade can complete against the requested GGUF."""
-    model_id = f"extra.{gguf_file}"
-    url = f"http://{host}:{port}/api/v1/chat/completions"
-    payload = json.dumps({
-        "model": model_id,
-        "messages": [{"role": "user", "content": "reply ok"}],
-        "max_tokens": 1,
-        "temperature": 0,
-    })
-    try:
-        result = subprocess.run(
-            ["curl", "-sf", "--max-time", "30", "-X", "POST", url,
-             "-H", "Content-Type: application/json", "-d", payload],
-            capture_output=True, text=True, timeout=35,
+    return _chat_completion_ready(
+        host,
+        port,
+        lemonade_model_id or f"extra.{gguf_file}",
+        api_prefix="/api/v1",
+        base_url=base_url,
+        disable_thinking=True,
+        require_visible_content=True,
+    )
+
+
+def _wait_for_model_readiness(
+    env: dict,
+    *,
+    model_id: str,
+    gguf_file: str,
+    llm_model_name: str,
+    lemonade_model_id: str = "",
+    attempts: int = 60,
+    initial_delay: float = 5,
+    interval: float = 5,
+    return_identity: bool = False,
+    return_proof: bool = False,
+    require_exact_context: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> bool | str | dict[str, object]:
+    """Prove exact runtime identity and one matching meaningful completion.
+
+    Legacy callers receive a boolean. Identity callers receive the concrete
+    runtime identity. Adapters receive identity, actual context, and proof time.
+    """
+    gpu_backend = str(env.get("GPU_BACKEND") or "nvidia").lower()
+    windows_native_llama = _is_windows_host_llama_server(env)
+    is_lemonade = _uses_lemonade_runtime(env)
+    runtime_base_url = ""
+    if is_lemonade:
+        runtime_base_url = _lemonade_runtime_base_url(env)
+        if not runtime_base_url:
+            return {} if return_proof else "" if return_identity else False
+        parsed_runtime = urlparse(runtime_base_url)
+        host = parsed_runtime.hostname or ""
+        port = str(
+            parsed_runtime.port
+            or (443 if parsed_runtime.scheme.casefold() == "https" else 80)
         )
-        if result.returncode != 0:
-            return False
-        data = json.loads(result.stdout or "{}")
-        return bool(data.get("choices"))
-    except (json.JSONDecodeError, subprocess.TimeoutExpired, OSError):
-        return False
+    elif windows_native_llama:
+        host = "127.0.0.1"
+        port = str(env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080")
+    elif gpu_backend == "apple":
+        host = _native_llama_health_host(env)
+        port = str(env.get("ODS_NATIVE_LLAMA_PORT") or env.get("OLLAMA_PORT") or "8080")
+    elif os.environ.get("ODS_HOST_INSTALL_DIR"):
+        host = "ods-llama-server"
+        port = "8080"
+    else:
+        host = "127.0.0.1"
+        port = str(env.get("OLLAMA_PORT") or "8080")
+
+    identity_path = "/api/v1/health" if is_lemonade else "/v1/models"
+    identity_url = (
+        f"{runtime_base_url}{identity_path}"
+        if is_lemonade
+        else f"http://{host}:{port}{identity_path}"
+    )
+    completion_model = llm_model_name or gguf_file
+    completion_prefix = "/v1"
+    if is_lemonade:
+        lemonade_model_id = lemonade_model_id or _resolve_lemonade_model_id(
+            env,
+            gguf_file,
+            base_url=runtime_base_url,
+        )
+        completion_model = lemonade_model_id
+        completion_prefix = str(env.get("LEMONADE_API_BASE_PATH") or "/api/v1")
+    expected_context = _positive_int(env.get("CTX_SIZE") or env.get("MAX_CONTEXT"))
+
+    logger.info("Waiting for requested model identity %s at %s", gguf_file, identity_url)
+    warmup_sent = False
+    if cancel_event is not None and cancel_event.is_set():
+        logger.info("Model readiness cancelled before probing %s", gguf_file)
+        return {} if return_proof else "" if return_identity else False
+    if initial_delay > 0:
+        if cancel_event is not None:
+            if cancel_event.wait(initial_delay):
+                logger.info("Model readiness cancelled before probing %s", gguf_file)
+                return {} if return_proof else "" if return_identity else False
+        else:
+            time.sleep(initial_delay)
+    for attempt in range(max(1, attempts)):
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info("Model readiness cancelled while probing %s", gguf_file)
+            return {} if return_proof else "" if return_identity else False
+        runtime_identity = ""
+        runtime_context = 0
+        runtime_checkpoint_identity = ""
+        try:
+            result = subprocess.run(
+                ["curl", "-s", "--max-time", "5", identity_url],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            body = result.stdout.strip()
+            if is_lemonade:
+                runtime_identity = _lemonade_loaded_model_identity(
+                    body,
+                    gguf_file,
+                    lemonade_model_id,
+                    expected_context,
+                )
+                if runtime_identity:
+                    runtime_context = _lemonade_loaded_context_length(
+                        body,
+                        expected_gguf_file=gguf_file,
+                        expected_model_id=lemonade_model_id,
+                    ) or 0
+                    runtime_checkpoint_identity = _lemonade_loaded_checkpoint_identity(
+                        body,
+                        expected_gguf_file=gguf_file,
+                        expected_model_id=lemonade_model_id,
+                    )
+                    if not runtime_context and _is_windows_host_lemonade(env):
+                        runtime_context = (
+                            _windows_lemonade_process_context_length(gguf_file) or 0
+                        )
+                if not runtime_identity and body and (not warmup_sent or attempt % 3 == 0):
+                    warmup_sent = _send_lemonade_warmup(
+                        host,
+                        port,
+                        lemonade_model_id,
+                        attempt,
+                        base_url=runtime_base_url,
+                    )
+            else:
+                runtime_identity = _llama_loaded_model_identity(
+                    body,
+                    model_id=model_id,
+                    gguf_file=gguf_file,
+                    llm_model_name=llm_model_name,
+                )
+                if runtime_identity:
+                    runtime_context = _llama_runtime_context_length(host, port)
+                    if (
+                        expected_context
+                        and not _runtime_context_matches_request(
+                            runtime_context,
+                            expected_context,
+                            require_exact=require_exact_context,
+                            allow_llama_alignment_padding=True,
+                        )
+                    ):
+                        runtime_identity = ""
+            if (
+                runtime_identity
+                and expected_context
+                and is_lemonade
+                and require_exact_context
+            ):
+                if not _runtime_context_matches_request(
+                    runtime_context,
+                    expected_context,
+                    require_exact=True,
+                    allow_llama_alignment_padding=False,
+                ):
+                    runtime_identity = ""
+            completion_request_model = (
+                str(runtime_identity)
+                if is_lemonade and runtime_identity
+                else str(completion_model)
+            )
+            if runtime_identity and _chat_completion_ready(
+                host,
+                port,
+                completion_request_model,
+                completion_prefix,
+                expected_model_id=str(runtime_identity),
+                expected_gguf_file=runtime_checkpoint_identity or gguf_file,
+                expected_llm_model_name=llm_model_name,
+                base_url=runtime_base_url if is_lemonade else "",
+                disable_thinking=is_lemonade,
+                require_visible_content=is_lemonade,
+            ):
+                logger.info("Model %s ready after %d attempts", gguf_file, attempt + 1)
+                if return_proof:
+                    reported_context = runtime_context or expected_context or 0
+                    if reported_context <= 0:
+                        return {}
+                    return {
+                        "identity": runtime_identity,
+                        "contextLength": reported_context,
+                        "contextVerified": runtime_context > 0,
+                        "verifiedAt": _iso_now(),
+                    }
+                return runtime_identity if return_identity else True
+            if attempt % 6 == 0:
+                logger.info(
+                    "Model %s readiness incomplete (attempt %d, identity=%s)",
+                    gguf_file,
+                    attempt + 1,
+                    bool(runtime_identity),
+                )
+        except subprocess.TimeoutExpired:
+            if attempt % 6 == 0:
+                logger.info("Model readiness attempt %d timed out", attempt + 1)
+        if attempt + 1 < attempts and interval > 0:
+            if cancel_event is not None:
+                if cancel_event.wait(interval):
+                    logger.info("Model readiness cancelled while probing %s", gguf_file)
+                    return {} if return_proof else "" if return_identity else False
+            else:
+                time.sleep(interval)
+    if return_proof:
+        return {}
+    return "" if return_identity else False
 
 
 def _is_windows_host_lemonade(env: dict) -> bool:
@@ -4066,17 +12601,137 @@ def _is_windows_host_lemonade(env: dict) -> bool:
     )
 
 
-def _restart_windows_lemonade(env: dict):
-    """Start managed Windows Lemonade through Task Scheduler.
+def _windows_lemonade_is_managed(env: dict) -> bool:
+    managed = str(env.get("AMD_INFERENCE_MANAGED") or "true").lower()
+    runtime_mode = str(env.get("AMD_INFERENCE_RUNTIME_MODE") or "").lower()
+    external = str(env.get("LEMONADE_EXTERNAL") or "false").lower()
+    return managed != "false" and runtime_mode != "external-lemonade" and external != "true"
 
-    Windows OpenSSH can end plain Start-Process children when the SSH logon
-    session exits. Task Scheduler gives the native Lemonade runtime an
-    independent lifecycle, which keeps fleet/dashboard activation stable.
+
+def _is_windows_host_llama_server(env: dict) -> bool:
+    runtime = env.get("AMD_INFERENCE_RUNTIME", "").lower()
+    runtime_mode = env.get("AMD_INFERENCE_RUNTIME_MODE", "").lower()
+    backend = env.get("LLM_BACKEND", "").lower()
+    location = env.get("AMD_INFERENCE_LOCATION", "").lower()
+    managed = env.get("AMD_INFERENCE_MANAGED", "true").lower()
+    return (
+        platform.system().lower() == "windows"
+        and env.get("GPU_BACKEND", "").lower() == "amd"
+        and location == "host"
+        and managed != "false"
+        and (
+            runtime_mode == "windows-llama-server-fallback"
+            or runtime == "llama-server"
+            or backend == "llama-server"
+        )
+    )
+
+
+def _restart_windows_native_llama_server(env_path: Path, env: dict):
+    """Restart managed native Windows llama-server.exe with the active .env."""
+    llama_bin = INSTALL_DIR / "llama-server" / "llama-server.exe"
+    llama_log = INSTALL_DIR / "data" / "llama-server.log"
+    pid_file = INSTALL_DIR / "data" / "llama-server.pid"
+    gguf_file = env.get("GGUF_FILE", "")
+    model_path = INSTALL_DIR / "data" / "models" / gguf_file
+    port = env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080"
+
+    if not llama_bin.exists():
+        raise RuntimeError(f"llama-server.exe not found at {llama_bin}")
+    if not _model_file_ready(model_path):
+        raise RuntimeError(f"Model file not ready for native llama-server: {model_path}")
+
+    ps_env = os.environ.copy()
+    ps_env.update({
+        "ODS_WIN_LLAMA_EXE": str(llama_bin),
+        "ODS_WIN_LLAMA_PID_FILE": str(pid_file),
+        "ODS_WIN_LLAMA_PORT": str(port),
+    })
+    script = r'''
+$ErrorActionPreference = "Stop"
+$llamaExe = $env:ODS_WIN_LLAMA_EXE
+$pidPath = $env:ODS_WIN_LLAMA_PID_FILE
+$port = [int]$env:ODS_WIN_LLAMA_PORT
+
+function Test-ODSLlamaProcess {
+    param($Proc)
+    if (-not $Proc) { return $false }
+    if ($Proc.Name -like "llama-server*") { return $true }
+    if ($Proc.ExecutablePath -and $Proc.ExecutablePath.Equals($llamaExe, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($Proc.CommandLine -and $Proc.CommandLine.IndexOf("llama-server", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    return $false
+}
+
+function Stop-ODSLlamaProcessId {
+    param([int]$ProcId)
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcId) -ErrorAction SilentlyContinue
+    if (-not (Test-ODSLlamaProcess $proc)) { return }
+    Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    & taskkill.exe /PID $ProcId /F | Out-Null
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "Could not stop native llama-server process $ProcId"
+}
+
+if (Test-Path $pidPath) {
+    $rawPid = (Get-Content -LiteralPath $pidPath -Raw).Trim()
+    if ($rawPid -match "^\d+$") {
+        Stop-ODSLlamaProcessId -ProcId ([int]$rawPid)
+    }
+    Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
+}
+
+foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Ignore)) {
+    if ($listener.OwningProcess -gt 0) {
+        Stop-ODSLlamaProcessId -ProcId ([int]$listener.OwningProcess)
+    }
+}
+exit 0
+'''
+    ps_cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    try:
+        result = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=90, env=ps_env)
+    except FileNotFoundError:
+        result = subprocess.run(
+            ["pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=ps_env,
+        )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Windows native llama-server stop failed: "
+            f"{(result.stderr or result.stdout).strip()[:500]}"
+        )
+
+    _launch_native_llama_server(env_path, llama_bin, llama_log, pid_file)
+
+
+def _restart_windows_lemonade(env: dict):
+    """Restart managed Windows Lemonade from the host-agent process.
+
+    Dashboard model activation runs through the persistent host-agent. Launching
+    Lemonade directly from that process avoids Task Scheduler hangs seen from
+    remote management sessions while still keeping cleanup bounded.
     """
+    if not _windows_lemonade_is_managed(env):
+        raise RuntimeError("Refusing to restart externally managed Windows Lemonade")
     exe = None
-    executable_names = ("lemonade-server.exe", "LemonadeServer.exe")
+    executable_names = ("LemonadeServer.exe", "lemonade-server.exe")
     install_folders = ("Lemonade Server", "lemonade_server", "LemonadeServer")
-    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+    install_roots = (
+        os.environ.get("LOCALAPPDATA"),
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+    )
+    for root in install_roots:
         if not root:
             continue
         for folder in install_folders:
@@ -4090,62 +12745,175 @@ def _restart_windows_lemonade(env: dict):
         if exe is not None:
             break
     if exe is None:
-        raise RuntimeError("Lemonade server executable not found under Program Files")
+        raise RuntimeError("Lemonade server executable not found under supported Windows install roots")
 
     ps_env = os.environ.copy()
     ps_env.update({
         "ODS_WIN_LEMONADE_EXE": str(exe),
+        "ODS_WIN_LEMONADE_HELPER": str(
+            INSTALL_DIR / "installers" / "windows" / "lib" / "backend-contract.ps1"
+        ),
+        "ODS_WIN_ENV_PATH": str(INSTALL_DIR / ".env"),
+        "ODS_WIN_LEMONADE_DIAGNOSTIC_LOG": str(
+            INSTALL_DIR / "logs" / "lemonade-launch.log"
+        ),
         "ODS_WIN_MODELS_DIR": str(INSTALL_DIR / "data" / "models"),
         "ODS_WIN_PID_FILE": str(INSTALL_DIR / "data" / "llama-server.pid"),
         "ODS_WIN_LEMONADE_PORT": env.get("AMD_INFERENCE_PORT", "8080") or "8080",
         "ODS_WIN_BIND_ADDR": env.get("BIND_ADDRESS", "127.0.0.1") or "127.0.0.1",
-        "ODS_WIN_LEMONADE_TASK": "ODSLemonadeRuntime",
+        "ODS_WIN_CONTEXT_SIZE": str(env.get("CTX_SIZE") or env.get("MAX_CONTEXT") or "0"),
     })
     script = r'''
 $ErrorActionPreference = "Stop"
 $exe = $env:ODS_WIN_LEMONADE_EXE
+$helperPath = $env:ODS_WIN_LEMONADE_HELPER
+$envPath = $env:ODS_WIN_ENV_PATH
+$diagnosticLog = $env:ODS_WIN_LEMONADE_DIAGNOSTIC_LOG
 $modelsDir = $env:ODS_WIN_MODELS_DIR
 $pidPath = $env:ODS_WIN_PID_FILE
 $port = [int]$env:ODS_WIN_LEMONADE_PORT
 $bindAddr = $env:ODS_WIN_BIND_ADDR
-$taskName = $env:ODS_WIN_LEMONADE_TASK
+$contextSize = [long]0
+$null = [long]::TryParse([string]$env:ODS_WIN_CONTEXT_SIZE, [ref]$contextSize)
+if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
+    throw "Windows Lemonade launch helper not found: $helperPath"
+}
+. $helperPath
+$adminApiKey = Get-ODSLemonadeAdminApiKey -EnvPath $envPath
+$launchContract = Get-ODSLemonadeLaunchContract `
+    -ExecutablePath $exe -Port $port -BindAddress $bindAddr `
+    -ModelsDir $modelsDir -ContextSize $contextSize -AdminApiKey $adminApiKey
+$bindAddr = $launchContract.BindAddress
+$binDir = Split-Path -Parent $exe
+$userProfile = [Environment]::GetFolderPath("UserProfile")
+$cacheBin = if ($userProfile) { Join-Path (Join-Path (Join-Path $userProfile ".cache") "lemonade") "bin" } else { $null }
+$binPrefix = $binDir.TrimEnd('\') + '\'
+$cachePrefix = if ($cacheBin) { $cacheBin.TrimEnd('\') + '\' } else { $null }
+$knownProcessNames = @("LemonadeServer.exe", "lemonade-server.exe", "lemonade-router.exe", "lemonade.exe")
+
+function Get-ODSPortOwners {
+    $owners = @{}
+    foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+        if ($listener.OwningProcess -gt 0) {
+            $owners[[int]$listener.OwningProcess] = $true
+        }
+    }
+    return $owners
+}
+
+function Test-ODSLemonadeProcess {
+    param($Proc, [hashtable]$PortOwners = $null)
+    if (-not $Proc) { return $false }
+    $portOwned = ($PortOwners -and $Proc.ProcessId -and $PortOwners.ContainsKey([int]$Proc.ProcessId))
+    $pathOwned = (
+        ($Proc.ExecutablePath -and $Proc.ExecutablePath.Equals($exe, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($Proc.ExecutablePath -and $Proc.ExecutablePath.StartsWith($binPrefix, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($cachePrefix -and $Proc.ExecutablePath -and $Proc.ExecutablePath.StartsWith($cachePrefix, [StringComparison]::OrdinalIgnoreCase))
+    )
+    $nameOwned = $false
+    if ($portOwned -and $Proc.Name) {
+        foreach ($knownName in $knownProcessNames) {
+            if ($Proc.Name.Equals($knownName, [StringComparison]::OrdinalIgnoreCase)) {
+                $nameOwned = $true
+                break
+            }
+        }
+    }
+    $commandOwned = (
+        $Proc.CommandLine -and
+        $Proc.CommandLine.IndexOf($modelsDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+        $Proc.CommandLine.IndexOf("lemonade", [StringComparison]::OrdinalIgnoreCase) -ge 0
+    )
+    return (
+        $pathOwned -or $nameOwned -or $commandOwned
+    )
+}
 
 function Stop-ODSProcessId {
-    param([int]$ProcId)
+    param(
+        [int]$ProcId,
+        [switch]$AllowStaleReference
+    )
+    $owned = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcId) -ErrorAction SilentlyContinue
+    # A Lemonade child can exit after its listening socket is enumerated but
+    # before CIM resolves the PID. Only accept that race when the PID itself
+    # is gone; a live PID without CIM metadata cannot prove ODS ownership.
+    if (-not $owned) {
+        $liveProcess = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+        if (-not $liveProcess -or $AllowStaleReference) {
+            return
+        }
+        throw "Refusing to stop unowned process $ProcId on configured Lemonade port $port"
+    }
+    $portOwners = Get-ODSPortOwners
+    if (-not (Test-ODSLemonadeProcess $owned $portOwners)) {
+        if ($AllowStaleReference) {
+            return
+        }
+        throw "Refusing to stop unowned process $ProcId on configured Lemonade port $port"
+    }
+
+    function Wait-ODSProcessExit {
+        param([int]$TargetPid)
+        for ($i = 0; $i -lt 30; $i++) {
+            if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { return $true }
+            Start-Sleep -Milliseconds 500
+        }
+        return $false
+    }
+
+    function Invoke-ODSTaskkillViaWmi {
+        param([int]$TargetPid)
+        try {
+            $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
+                -Arguments @{ CommandLine = ("cmd.exe /c taskkill.exe /PID {0} /T /F" -f $TargetPid) } `
+                -ErrorAction Stop
+            return ([int]$result.ReturnValue -eq 0)
+        } catch {
+            return $false
+        }
+    }
+
     Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
-    for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { return }
-        Start-Sleep -Milliseconds 500
-    }
-    & taskkill.exe /PID $ProcId /T /F | Out-Null
-    for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue)) { return }
-        Start-Sleep -Milliseconds 500
-    }
+    if (Wait-ODSProcessExit -TargetPid $ProcId) { return }
+    [void](Invoke-ODSTaskkillViaWmi -TargetPid $ProcId)
+    if (Wait-ODSProcessExit -TargetPid $ProcId) { return }
     throw "Could not stop process $ProcId"
 }
 
 function Get-ODSLemonadeProcesses {
+    $portOwners = Get-ODSPortOwners
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($binDir, [StringComparison]::OrdinalIgnoreCase)) -or
-        ($cacheBin -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($cacheBin, [StringComparison]::OrdinalIgnoreCase)) -or
-        ($_.CommandLine -and $_.CommandLine.IndexOf($modelsDir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        Test-ODSLemonadeProcess $_ $portOwners
     }
 }
 
-$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+function Get-ODSHealthyRouter {
+    foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+        if ($listener.OwningProcess -le 0) { continue }
+        $candidate = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $listener.OwningProcess) -ErrorAction SilentlyContinue
+        $portOwners = @{}
+        $portOwners[[int]$listener.OwningProcess] = $true
+        if (-not (Test-ODSLemonadeProcess $candidate $portOwners)) { continue }
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/api/v1/health" -f $port) -TimeoutSec 2
+            if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $candidate }
+        } catch {}
+    }
+    return $null
+}
+
 if (Test-Path $pidPath) {
     $rawPid = (Get-Content -LiteralPath $pidPath -Raw).Trim()
-    if ($rawPid -match '^\d+$') { Stop-ODSProcessId -ProcId ([int]$rawPid) }
+    if ($rawPid -match '^\d+$') {
+        # Windows can reuse a PID after the recorded Lemonade process exits.
+        [void](Stop-ODSProcessId -ProcId ([int]$rawPid) -AllowStaleReference)
+    }
     Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
 }
 foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
     if ($listener.OwningProcess -gt 0) { Stop-ODSProcessId -ProcId ([int]$listener.OwningProcess) }
 }
-$binDir = Split-Path -Parent $exe
-$userProfile = [Environment]::GetFolderPath("UserProfile")
-$cacheBin = if ($userProfile) { Join-Path (Join-Path (Join-Path $userProfile ".cache") "lemonade") "bin" } else { $null }
 foreach ($child in @(Get-ODSLemonadeProcesses)) {
     Stop-ODSProcessId -ProcId ([int]$child.ProcessId)
 }
@@ -4155,85 +12923,115 @@ if ($remaining.Count -gt 0) {
     throw "Could not stop existing Lemonade processes: $ids"
 }
 
-$argString = "serve --port $port --host $bindAddr --no-tray --llamacpp vulkan --extra-models-dir `"$modelsDir`""
-$launchMethod = "scheduled task"
-try {
-    $action = New-ScheduledTaskAction -Execute $exe -Argument $argString -WorkingDirectory (Split-Path -Parent $exe)
-    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddYears(1))
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-} catch {
-    if ($existingTask) {
-        try {
-            Write-Warning "Could not refresh Lemonade scheduled task; reusing existing task: $_"
-            Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-        } catch {
-            $launchMethod = "direct process"
-            Write-Warning "Could not start Lemonade through Task Scheduler: $_"
-            Start-Process -FilePath $exe -ArgumentList $argString -WindowStyle Hidden -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
-        }
-    } else {
-        $launchMethod = "direct process"
-        Write-Warning "Could not start Lemonade through Task Scheduler: $_"
-        Start-Process -FilePath $exe -ArgumentList $argString -WindowStyle Hidden -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
-    }
-}
+$launchMethod = "direct process"
+$directProcess = Start-ODSLemonadeDirectProcess -Contract $launchContract -DiagnosticLogPath $diagnosticLog
 $proc = $null
-for ($i = 0; $i -lt 45; $i++) {
+for ($i = 0; $i -lt 75; $i++) {
     Start-Sleep -Seconds 1
-    $proc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($exe, [StringComparison]::OrdinalIgnoreCase) } |
-        Sort-Object ProcessId -Descending |
-        Select-Object -First 1
+    $proc = Get-ODSHealthyRouter
     if ($proc) { break }
 }
-if (-not $proc -and $launchMethod -eq "scheduled task") {
-    $launchMethod = "direct process"
-    Write-Warning "Lemonade scheduled task did not start a server process. Starting directly."
-    try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
-    foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
-        if ($listener.OwningProcess -gt 0) { Stop-ODSProcessId -ProcId ([int]$listener.OwningProcess) }
-    }
-    Start-Process -FilePath $exe -ArgumentList $argString -WindowStyle Hidden -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
-    for ($i = 0; $i -lt 15; $i++) {
-        Start-Sleep -Seconds 1
-        $proc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($exe, [StringComparison]::OrdinalIgnoreCase) } |
-            Sort-Object ProcessId -Descending |
-            Select-Object -First 1
-        if ($proc) { break }
-    }
-}
 if (-not $proc) {
-    $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-    $taskResult = if ($taskInfo) { $taskInfo.LastTaskResult } else { "unknown" }
-    throw "Lemonade $launchMethod started but no Lemonade process was found (task result: $taskResult)"
+    $launchDiagnostics = Get-ODSLemonadeLaunchDiagnostics `
+        -ChildProcess $directProcess
+    throw "Lemonade $launchMethod started but no healthy owned router was found. $(Format-ODSLemonadeLaunchDiagnostics -Diagnostics $launchDiagnostics)"
+}
+if ($launchContract.RequiresRuntimeConfiguration) {
+    try {
+        $null = Set-ODSLemonadeModernRuntimeConfig `
+            -Port $port -ModelsDir $modelsDir `
+            -AdminApiKey $adminApiKey -ContextSize $contextSize
+    } catch {
+        $configDiagnostics = Get-ODSLemonadeLaunchDiagnostics `
+            -ChildProcess $directProcess
+        throw "Lemonade 10.7+ runtime configuration failed: $_. $(Format-ODSLemonadeLaunchDiagnostics -Diagnostics $configDiagnostics)"
+    }
 }
 New-Item -ItemType Directory -Path (Split-Path -Parent $pidPath) -Force | Out-Null
 Set-Content -LiteralPath $pidPath -Value $proc.ProcessId
 '''
-    result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        env=ps_env,
-    )
+    log_dir = INSTALL_DIR / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_stamp = time.strftime("%Y%m%d-%H%M%S")
+    wrapper_stdout = log_dir / f"lemonade-restart-{log_stamp}.stdout.log"
+    wrapper_stderr = log_dir / f"lemonade-restart-{log_stamp}.stderr.log"
+
+    def summarize_powershell_output(result=None) -> str:
+        parts = []
+        for path in (wrapper_stderr, wrapper_stdout):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                text = ""
+            if text:
+                parts.append(text)
+        if result is not None:
+            parts.extend(
+                part.strip()
+                for part in (getattr(result, "stderr", ""), getattr(result, "stdout", ""))
+                if part and part.strip()
+            )
+        output = "\n".join(parts).strip()
+        output = re.sub(
+            r"(?i)(Authorization\s*[:=]\s*Bearer\s+|Bearer\s+)[^\s'\";]+",
+            r"\1[redacted]",
+            output,
+        )
+        output = re.sub(
+            r"(?i)((?:LEMONADE_ADMIN_API_KEY|LITELLM_LEMONADE_API_KEY|api[-_]?key)\s*[=:]\s*)[^\s'\";]+",
+            r"\1[redacted]",
+            output,
+        )
+        return output[-1200:] if output else "no PowerShell output captured"
+
+    try:
+        with wrapper_stdout.open("w", encoding="utf-8") as stdout_file, \
+                wrapper_stderr.open("w", encoding="utf-8") as stderr_file:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                stdout=stdout_file,
+                stderr=stderr_file,
+                text=True,
+                timeout=120,
+                env=ps_env,
+            )
+    except subprocess.TimeoutExpired as exc:
+        details = summarize_powershell_output()
+        raise RuntimeError(
+            f"Windows Lemonade restart timed out after {exc.timeout} seconds: {details}"
+        ) from exc
     if result.returncode != 0:
-        raise RuntimeError(f"Windows Lemonade restart failed: {(result.stderr or result.stdout).strip()[:500]}")
-    logger.info("Windows Lemonade scheduled task started")
+        details = summarize_powershell_output(result)
+        logger.error(
+            "Windows Lemonade restart failed with exit code %s: %s",
+            result.returncode,
+            details,
+        )
+        raise RuntimeError(
+            "Windows Lemonade restart failed with exit code "
+            f"{result.returncode}: {details}"
+        )
+    logger.info("Windows Lemonade direct process started")
 
 
 def _render_runtime_config(
     install_dir: Path,
     surface: str,
     *,
+    model: str = "",
     gguf_file: str,
+    lemonade_model_id: str,
     lemonade_api_key: str,
     lemonade_api_base: str,
+    llm_base_url: str = "",
     ods_mode: str,
     gpu_backend: str,
+    context_length: int | None = None,
+    switchboard_mode: str = "enabled",
+    remote_llm_enabled: bool = False,
+    remote_llm_transport: str = "",
+    remote_llm_base_url: str = "",
+    remote_llm_model: str = "",
 ) -> bool:
     renderer = install_dir / "scripts" / "render-runtime-configs.py"
     if not renderer.exists():
@@ -4243,22 +13041,45 @@ def _render_runtime_config(
         str(renderer),
         "--surface",
         surface,
+        "--switchboard-mode",
+        switchboard_mode,
         "--ods-mode",
         ods_mode,
         "--gpu-backend",
         gpu_backend,
+        "--model",
+        model or _local_model_name_from_gguf(gguf_file),
         "--gguf-file",
         gguf_file,
+        "--lemonade-model-id",
+        lemonade_model_id,
         "--lemonade-api-base",
         lemonade_api_base,
-        "--litellm-key",
-        lemonade_api_key,
+        "--llm-base-url",
+        llm_base_url or "http://llama-server:8080/v1",
         "--output-root",
         str(install_dir),
         "--write",
     ]
+    if remote_llm_enabled:
+        cmd.extend([
+            "--remote-llm-enabled", "true",
+            "--remote-llm-transport", remote_llm_transport,
+            "--remote-llm-base-url", remote_llm_base_url,
+            "--remote-llm-model", remote_llm_model,
+        ])
+    if context_length is not None:
+        cmd.extend(["--context-length", str(context_length)])
+    renderer_env = os.environ.copy()
+    renderer_env["ODS_RENDER_LITELLM_KEY"] = lemonade_api_key
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=renderer_env,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Runtime config renderer failed for %s: %s", surface, exc)
         return False
@@ -4272,48 +13093,155 @@ def _render_runtime_config(
     return True
 
 
-def _write_lemonade_config(install_dir: Path, gguf_file: str):
+def _normal_switchboard_mode(env: dict) -> str:
+    # Fresh installers persist ``enabled`` explicitly. An absent key belongs to
+    # an older/unmanaged environment and retains its direct-route behavior.
+    value = str(env.get("ODS_MODEL_SWITCHBOARD") or "observe").strip().lower()
+    return value if value in {"legacy", "observe", "enabled"} else "observe"
+
+
+def _runtime_lemonade_api_base(env: dict) -> str:
+    base = "http://llama-server:8080/api/v1"
+    if str(env.get("AMD_INFERENCE_LOCATION") or "").lower() == "host":
+        lemonade_port = env.get("AMD_INFERENCE_PORT", "8080") or "8080"
+        base = f"http://host.docker.internal:{lemonade_port}/api/v1"
+    return base
+
+
+def _runtime_llama_api_base(env: dict) -> str:
+    if _is_windows_host_llama_server(env):
+        port = env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080"
+        return f"http://host.docker.internal:{port}/v1"
+    configured = str(env.get("LLM_API_URL") or "").strip()
+    if configured and "litellm" not in configured.lower():
+        return configured
+    return "http://llama-server:8080/v1"
+
+
+def _render_model_router_runtime_configs(
+    install_dir: Path,
+    env: dict,
+    *,
+    model: str,
+    gguf_file: str,
+    lemonade_model_id: str,
+    context_length: int,
+) -> None:
+    """Render router/LiteLLM switchboard inputs before dependent restarts."""
+    switchboard_mode = _normal_switchboard_mode(env)
+    enabled = switchboard_mode == "enabled"
+    api_key = (
+        env.get("LITELLM_LEMONADE_API_KEY")
+        or env.get("LITELLM_KEY")
+        or env.get("LITELLM_MASTER_KEY")
+        or "sk-lemonade"
+    )
+    common = {
+        "model": model,
+        "gguf_file": gguf_file,
+        "lemonade_model_id": lemonade_model_id,
+        "lemonade_api_key": api_key,
+        "lemonade_api_base": _runtime_lemonade_api_base(env),
+        "llm_base_url": _runtime_llama_api_base(env),
+        "ods_mode": env.get("ODS_MODE", "local"),
+        "gpu_backend": env.get("GPU_BACKEND", "nvidia"),
+        "context_length": int(context_length),
+        "switchboard_mode": switchboard_mode,
+    }
+    surfaces = ["model-router-endpoints"]
+    if str(common["ods_mode"]).strip().lower() != "cloud":
+        surfaces.append("litellm-switchboard")
+    for surface in surfaces:
+        if _render_runtime_config(install_dir, surface, **common):
+            continue
+        message = f"Failed to render required {surface} config"
+        if enabled:
+            raise RuntimeError(message)
+        logger.warning("%s; switchboard mode is %s", message, switchboard_mode)
+
+
+def _write_lemonade_config(
+    install_dir: Path,
+    gguf_file: str,
+    lemonade_model_id: str = "",
+):
     """Regenerate lemonade.yaml with the correct model ID for LiteLLM.
 
     Lemonade exposes models as ``extra.<GGUF_FILE>`` — the LiteLLM config
     must reference the exact ID, not a wildcard passthrough.
     Mirrors bootstrap-upgrade.sh lines 369-382.
     """
-    config_path = install_dir / "config" / "litellm" / "lemonade.yaml"
     # Read from .env via load_env, NOT os.environ. The host-agent systemd
     # unit does not source .env as an EnvironmentFile, so os.environ is
     # unreliable for installer-written values; falling back to the legacy
     # static "sk-lemonade" would silently revert key rotation.
     env = load_env(install_dir / ".env")
     lemonade_api_key = env.get("LITELLM_LEMONADE_API_KEY", "sk-lemonade")
+    lemonade_model_id = (
+        str(lemonade_model_id or "").strip()
+        or str(env.get("LEMONADE_MODEL") or "").strip()
+        or f"extra.{gguf_file}"
+    )
     ods_mode = env.get("ODS_MODE", "lemonade")
     gpu_backend = env.get("GPU_BACKEND", "amd")
     lemonade_api_base = "http://llama-server:8080/api/v1"
     if env.get("AMD_INFERENCE_LOCATION", "").lower() == "host":
         lemonade_port = env.get("AMD_INFERENCE_PORT", "8080") or "8080"
         lemonade_api_base = f"http://host.docker.internal:{lemonade_port}/api/v1"
-    if _render_runtime_config(
+    if not _render_runtime_config(
         install_dir,
         "litellm-lemonade",
         gguf_file=gguf_file,
+        lemonade_model_id=lemonade_model_id,
         lemonade_api_key=lemonade_api_key,
         lemonade_api_base=lemonade_api_base,
         ods_mode=ods_mode,
         gpu_backend=gpu_backend,
     ):
-        logger.info("Wrote lemonade.yaml via runtime renderer for model: extra.%s", gguf_file)
-        return
+        raise RuntimeError("Failed to render required litellm-lemonade config")
+    logger.info(
+        "Wrote lemonade.yaml via runtime renderer for model: %s",
+        lemonade_model_id,
+    )
 
+
+def _write_windows_native_litellm_config(install_dir: Path, gguf_file: str, env: dict):
+    """Regenerate LiteLLM local.yaml for native Windows llama-server."""
+    # ODS-CONTRACT-WRITER: litellm-local-native
+    config_path = install_dir / "config" / "litellm" / "local.yaml"
+    port = env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080"
+    api_base = f"http://host.docker.internal:{port}/v1"
     content = (
         "model_list:\n"
-        "  - model_name: \"*\"\n"
+        "  - model_name: ods/current\n"
         "    litellm_params:\n"
-        f"      model: openai/extra.{gguf_file}\n"
-        f"      api_base: {lemonade_api_base}\n"
-        f"      api_key: {lemonade_api_key}\n"
+        f"      model: openai/{gguf_file}\n"
+        f"      api_base: {api_base}\n"
+        "      api_key: not-needed\n"
         "      extra_body:\n"
         "        chat_template_kwargs:\n"
         "          enable_thinking: false\n"
+        "\n"
+        "  - model_name: default\n"
+        "    litellm_params:\n"
+        f"      model: openai/{gguf_file}\n"
+        f"      api_base: {api_base}\n"
+        "      api_key: not-needed\n"
+        "      extra_body:\n"
+        "        chat_template_kwargs:\n"
+        "          enable_thinking: false\n"
+        "\n"
+        "  - model_name: \"*\"\n"
+        "    litellm_params:\n"
+        "      model: openai/*\n"
+        f"      api_base: {api_base}\n"
+        "      api_key: not-needed\n"
+        "      extra_body:\n"
+        "        chat_template_kwargs:\n"
+        "          enable_thinking: false\n"
+        "\n"
+        "general_settings:\n"
+        "  master_key: os.environ/LITELLM_MASTER_KEY\n"
         "\n"
         "litellm_settings:\n"
         "  drop_params: true\n"
@@ -4321,64 +13249,82 @@ def _write_lemonade_config(install_dir: Path, gguf_file: str):
         "  request_timeout: 900\n"
         "  stream_timeout: 900\n"
     )
-    config_path.write_text(content, encoding="utf-8")
-    logger.info("Wrote lemonade.yaml for model: extra.%s", gguf_file)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(config_path, content)
+    logger.info("Wrote native Windows LiteLLM local.yaml for model: %s", gguf_file)
 
 
-def _patch_hermes_model_config(
-    path: Path,
+def _patch_hermes_config_text(
+    text: str,
     model_name: str,
     base_url: str | None = None,
     context_length: int | None = None,
-) -> bool:
-    """Patch model routing fields in Hermes config.
-
-    Hermes copies the template once into data/hermes/config.yaml and then uses
-    the persisted copy as source of truth. Patch both when present so current
-    and future Hermes starts request the model that ODS just loaded.
-
-    Non-fatal: the live config lives in a container-owned dir (UID 10000,
-    mode 0700) so the host-agent often can't read or write it. Treat any
-    permission error as a skip, not a failure.
-    """
-    try:
-        if not path.exists():
-            return False
-    except PermissionError:
-        logger.warning(
-            "Hermes config %s not statable by host-agent (container-owned dir); "
-            "skipping patch. Operator can manually edit the live config and then "
-            "`docker restart ods-hermes` to pick up the new model.",
-            path,
-        )
-        return False
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        logger.warning("Could not read Hermes config for model patch: %s", path)
-        return False
-
+    max_tokens: int = 1024,
+) -> tuple[str, bool]:
+    """Return Hermes YAML with its routing fields updated line-for-line."""
+    lines = text.splitlines()
     in_model_block = False
+    model_block_found = False
+    model_indent = "  "
+    model_fields = set()
     changed = False
     new_lines = []
+
+    def add_missing_model_fields() -> None:
+        nonlocal changed
+        if "default" not in model_fields:
+            new_lines.append(f'{model_indent}default: "{model_name}"')
+            changed = True
+        if base_url and "base_url" not in model_fields:
+            new_lines.append(f'{model_indent}base_url: "{base_url}"')
+            changed = True
+        if context_length and "context_length" not in model_fields:
+            new_lines.append(f"{model_indent}context_length: {int(context_length)}")
+            changed = True
+        if max_tokens and "max_tokens" not in model_fields:
+            new_lines.append(f"{model_indent}max_tokens: {int(max_tokens)}")
+            changed = True
+
     for line in lines:
         if re.match(r"^model:\s*(?:#.*)?$", line):
             in_model_block = True
+            model_block_found = True
+            model_fields = set()
             new_lines.append(line)
             continue
         if in_model_block and line and not line.startswith((" ", "\t", "#")):
+            add_missing_model_fields()
             in_model_block = False
         if in_model_block and re.match(r"^\s+default:\s*", line):
+            model_fields.add("default")
+            model_indent = line[:len(line) - len(line.lstrip())]
             indent = line[:len(line) - len(line.lstrip())]
             new_line = f'{indent}default: "{model_name}"'
             new_lines.append(new_line)
             changed = changed or new_line != line
             continue
         if base_url and in_model_block and re.match(r"^\s+base_url:\s*", line):
+            model_fields.add("base_url")
+            model_indent = line[:len(line) - len(line.lstrip())]
             indent = line[:len(line) - len(line.lstrip())]
             new_line = f'{indent}base_url: "{base_url}"'
             new_lines.append(new_line)
             changed = changed or new_line != line
+            continue
+        if context_length and in_model_block and re.match(r"^\s+context_length:\s*", line):
+            model_fields.add("context_length")
+            model_indent = line[:len(line) - len(line.lstrip())]
+            indent = line[:len(line) - len(line.lstrip())]
+            new_line = f"{indent}context_length: {int(context_length)}"
+            new_lines.append(new_line)
+            changed = changed or new_line != line
+            continue
+        if in_model_block and re.match(r"^\s+max_tokens:\s*", line):
+            # Preserve an operator's explicit output cap. ODS only supplies
+            # its bounded default when the field is absent.
+            model_fields.add("max_tokens")
+            model_indent = line[:len(line) - len(line.lstrip())]
+            new_lines.append(line)
             continue
         if context_length and re.match(r"^\s+context_length:\s*", line):
             indent = line[:len(line) - len(line.lstrip())]
@@ -4388,15 +13334,1306 @@ def _patch_hermes_model_config(
             continue
         new_lines.append(line)
 
+    if in_model_block:
+        add_missing_model_fields()
+    elif not model_block_found:
+        if new_lines and new_lines[-1]:
+            new_lines.append("")
+        new_lines.extend([
+            "model:",
+            f'{model_indent}default: "{model_name}"',
+        ])
+        if base_url:
+            new_lines.append(f'{model_indent}base_url: "{base_url}"')
+        if context_length:
+            new_lines.append(f"{model_indent}context_length: {int(context_length)}")
+        if max_tokens:
+            new_lines.append(f"{model_indent}max_tokens: {int(max_tokens)}")
+        changed = True
+
+    return "\n".join(new_lines) + "\n", changed
+
+
+def _patch_hermes_model_config(
+    path: Path,
+    model_name: str,
+    base_url: str | None = None,
+    context_length: int | None = None,
+) -> bool:
+    """Patch a host-writable Hermes config file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.warning("Could not read Hermes config for model patch: %s", path)
+        return False
+    patched, changed = _patch_hermes_config_text(
+        text,
+        model_name,
+        base_url=base_url,
+        context_length=context_length,
+    )
     if not changed:
         return False
     try:
-        path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        _atomic_write_text(path, patched)
         logger.info("Patched Hermes model.default in %s to %s", path, model_name)
         return True
     except OSError:
         logger.warning("Could not write Hermes config model patch: %s", path)
         return False
+
+
+def _container_exists(container: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--type", "container", "--format", "{{.Id}}", container],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Could not inspect optional container {container}: {exc}") from exc
+    if result.returncode == 0:
+        return bool(result.stdout.strip())
+    detail = (result.stderr or result.stdout or "").strip()
+    if "no such" in detail.casefold() or "not found" in detail.casefold():
+        return False
+    raise RuntimeError(f"Could not inspect optional container {container}: {detail[:300]}")
+
+
+def _container_running(container: str) -> bool:
+    try:
+        result = subprocess.run(
+            [
+                "docker", "inspect", "--type", "container", "--format",
+                "{{.State.Running}}", container,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip().casefold() == "true"
+
+
+def _capture_container_state(container: str) -> dict[str, bool]:
+    """Capture optional-container existence/running state without ambiguity."""
+    if not _container_exists(container):
+        return {"exists": False, "running": False}
+    try:
+        result = subprocess.run(
+            [
+                "docker", "inspect", "--type", "container", "--format",
+                "{{.State.Running}}", container,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Could not capture runtime state for {container}: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not capture runtime state for {container}: {detail[:300]}")
+    value = result.stdout.strip().casefold()
+    if value not in {"true", "false"}:
+        raise RuntimeError(f"Docker returned an invalid running state for {container}: {value!r}")
+    return {"exists": True, "running": value == "true"}
+
+
+def _wait_for_container_health(container: str, attempts: int = 60) -> None:
+    """Wait until a restarted dependent is healthy, failing on terminal states."""
+    for attempt in range(attempts):
+        try:
+            result = subprocess.run(
+                [
+                    "docker", "inspect", "--type", "container", "--format",
+                    "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                    container,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Could not inspect health for {container}: {exc}") from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"Could not inspect health for {container}: {detail[:300]}")
+        status = result.stdout.strip().casefold()
+        if status in {"healthy", "none"}:
+            if _capture_container_state(container).get("running"):
+                return
+            raise RuntimeError(f"{container} exited while waiting for health")
+        if status == "unhealthy":
+            raise RuntimeError(f"{container} became unhealthy after model activation")
+        if status != "starting":
+            raise RuntimeError(f"Docker returned invalid health state for {container}: {status!r}")
+        if attempt + 1 < attempts:
+            time.sleep(2)
+    raise RuntimeError(f"{container} did not become healthy after model activation")
+
+
+def _restart_existing_container(
+    container: str,
+    expected_state: dict[str, bool] | None = None,
+    *,
+    recreate: bool = False,
+) -> bool:
+    """Restart or recreate a dependent only when it was already running.
+
+    Recreate is required after atomically replacing a host file that is bind
+    mounted into Docker Desktop. A plain ``docker restart`` keeps the old bind
+    mount inode and can leave the dependent on the previous model route.
+    """
+    state = expected_state or _capture_container_state(container)
+    if not state["exists"]:
+        logger.info("Skipping restart for optional missing container %s", container)
+        return False
+    if not state["running"]:
+        logger.info("Preserving stopped optional container %s", container)
+        return False
+    current = _capture_container_state(container)
+    if not current["exists"] or not current["running"]:
+        raise RuntimeError(f"{container} stopped during model activation")
+    if recreate:
+        ok, error = docker_compose_recreate([container.removeprefix("ods-")])
+        if not ok:
+            raise RuntimeError(f"Could not recreate {container}: {error}")
+    else:
+        result = subprocess.run(
+            ["docker", "restart", container],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"docker restart {container} failed (exit {result.returncode}): {detail[:300]}"
+            )
+    return True
+
+
+def _restore_container_state(
+    container: str,
+    previous: dict[str, bool],
+    *,
+    recreate: bool = False,
+) -> bool:
+    """Restore a captured optional-container running state during rollback."""
+    if not previous.get("exists"):
+        return False
+    current = _capture_container_state(container)
+    if previous.get("running"):
+        if recreate:
+            ok, error = docker_compose_recreate([container.removeprefix("ods-")])
+            if not ok:
+                raise RuntimeError(f"Could not restore {container}: {error}")
+        else:
+            result = subprocess.run(
+                ["docker", "restart", container],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise RuntimeError(f"Could not restore {container}: {detail[:300]}")
+        return True
+    if current.get("running"):
+        result = subprocess.run(
+            ["docker", "stop", container],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"Could not restore stopped state for {container}: {detail[:300]}")
+    return False
+
+
+def _opencode_config_paths() -> tuple[Path, ...]:
+    """Return current, ODS-compatibility, and legacy global config paths."""
+    config_dir = Path.home() / ".config" / "opencode"
+    legacy_dir = Path.home() / ".local" / "share" / "opencode"
+    return (
+        config_dir / "opencode.json",
+        config_dir / "config.json",
+        config_dir / "opencode.jsonc",
+        legacy_dir / "opencode.json",
+        legacy_dir / "opencode.jsonc",
+    )
+
+
+def _parse_jsonc(text: str) -> dict:
+    """Parse JSONC comments/trailing commas without corrupting string content."""
+    output = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        character = text[index]
+        following = text[index + 1] if index + 1 < len(text) else ""
+        if in_string:
+            output.append(character)
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == '"':
+            in_string = True
+            output.append(character)
+            index += 1
+            continue
+        if character == "/" and following == "/":
+            index += 2
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+            continue
+        if character == "/" and following == "*":
+            index += 2
+            while index + 1 < len(text) and text[index:index + 2] != "*/":
+                index += 1
+            if index + 1 >= len(text):
+                raise ValueError("unterminated block comment")
+            index += 2
+            continue
+        output.append(character)
+        index += 1
+
+    without_comments = "".join(output)
+    output = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(without_comments):
+        character = without_comments[index]
+        if in_string:
+            output.append(character)
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == '"':
+            in_string = True
+            output.append(character)
+            index += 1
+            continue
+        if character == ",":
+            lookahead = index + 1
+            while lookahead < len(without_comments) and without_comments[lookahead].isspace():
+                lookahead += 1
+            if lookahead < len(without_comments) and without_comments[lookahead] in "}]":
+                index += 1
+                continue
+        output.append(character)
+        index += 1
+
+    parsed = json.loads("".join(output))
+    if not isinstance(parsed, dict):
+        raise ValueError("root value is not an object")
+    return parsed
+
+
+def _merge_config_objects(target: dict, source: dict) -> dict:
+    """Deep-merge OpenCode config objects in increasing precedence order."""
+    result = json.loads(json.dumps(target))
+    for key, value in source.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge_config_objects(result[key], value)
+        else:
+            result[key] = json.loads(json.dumps(value))
+    return result
+
+
+def _opencode_config_precedence(path: Path) -> tuple[int, int]:
+    """Sort OpenCode global configs from legacy/compatibility to current."""
+    normalized = path.as_posix().casefold()
+    legacy = "/.local/share/opencode/" in normalized
+    if legacy:
+        generation = 0
+    elif path.name.casefold() == "config.json":
+        generation = 1
+    else:
+        generation = 2
+    jsonc_priority = 1 if path.suffix.casefold() == ".jsonc" else 0
+    return generation, jsonc_priority
+
+
+def _opencode_installed() -> bool:
+    executable = "opencode.exe" if platform.system() == "Windows" else "opencode"
+    return bool(
+        shutil.which("opencode")
+        or (Path.home() / ".opencode" / "bin" / executable).is_file()
+    )
+
+
+def _capture_opencode_config() -> dict | None:
+    """Snapshot OpenCode config, using either compatibility file as a source."""
+    paths = _opencode_config_paths()
+    files: dict[Path, dict] = {}
+    parsed_sources: list[tuple[Path, dict]] = []
+    parse_errors = []
+    for position, path in enumerate(paths):
+        snapshot = _snapshot_text_file(path)
+        if not snapshot["exists"]:
+            files[path] = {
+                **snapshot,
+                "parsed": None,
+                "write": position < 2,
+            }
+            continue
+        text = str(snapshot["text"] or "")
+        parsed = None
+        try:
+            parsed = _parse_jsonc(text) if path.suffix.casefold() == ".jsonc" else json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("root value is not an object")
+            parsed_sources.append((path, parsed))
+        except (json.JSONDecodeError, ValueError) as exc:
+            parse_errors.append(f"{path}: {exc}")
+        files[path] = {
+            **snapshot,
+            "parsed": parsed,
+            "write": True,
+        }
+
+    if parse_errors:
+        raise RuntimeError(
+            "OpenCode config is malformed and cannot be updated safely: "
+            + "; ".join(parse_errors)
+        )
+    if not any(item["exists"] for item in files.values()) and not _opencode_installed():
+        return None
+    source: dict = {}
+    for _path, parsed in sorted(
+        parsed_sources,
+        key=lambda item: _opencode_config_precedence(item[0]),
+    ):
+        source = _merge_config_objects(source, parsed)
+    return {"files": files, "source": source}
+
+
+def _atomic_write_json(path: Path, value: dict, mode: int = 0o600) -> None:
+    """Atomically replace a JSON file with explicit owner-only permissions."""
+    _atomic_write_text(path, json.dumps(value, indent=2) + "\n", mode)
+
+
+def _opencode_route(env: dict) -> tuple[str, str]:
+    """Return the host-visible OpenAI-compatible endpoint and API key."""
+    if _normal_switchboard_mode(env) == "enabled":
+        port = str(env.get("LITELLM_PORT") or "4000")
+        api_key = str(env.get("LITELLM_KEY") or "")
+        if not api_key:
+            raise RuntimeError("LITELLM_KEY is required to update the OpenCode switchboard route")
+        return f"http://127.0.0.1:{port}/v1", api_key
+
+    gpu_backend = str(env.get("GPU_BACKEND") or "nvidia").lower()
+    if _is_windows_host_lemonade(env):
+        port = str(env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080")
+        return f"http://127.0.0.1:{port}/api/v1", "no-key"
+    windows_native = _is_windows_host_llama_server(env)
+    if _uses_lemonade_runtime(env) and not windows_native:
+        port = str(env.get("LITELLM_PORT") or "4000")
+        api_key = str(env.get("LITELLM_KEY") or "")
+        if not api_key:
+            raise RuntimeError("LITELLM_KEY is required to update the OpenCode Lemonade route")
+        return f"http://127.0.0.1:{port}/v1", api_key
+
+    if gpu_backend == "apple":
+        host = _native_llama_health_host(env)
+        port = str(env.get("ODS_NATIVE_LLAMA_PORT") or env.get("OLLAMA_PORT") or "8080")
+    elif windows_native:
+        host = "127.0.0.1"
+        port = str(env.get("AMD_INFERENCE_PORT") or env.get("OLLAMA_PORT") or "8080")
+    else:
+        host = "127.0.0.1"
+        port = str(env.get("OLLAMA_PORT") or "8080")
+    return f"http://{host}:{port}/v1", "no-key"
+
+
+def _opencode_model_route(env: dict, model_id: str) -> tuple[str, str, str]:
+    provider_id = "llama-server"
+    if _normal_switchboard_mode(env) == "enabled":
+        return provider_id, "ods/current", "ods/current"
+    return provider_id, model_id, model_id
+
+
+def _opencode_config_matches(
+    config: object,
+    provider_id: str,
+    model_id: str,
+    base_url: str,
+    api_key: str,
+    context_length: int,
+) -> bool:
+    if not isinstance(config, dict):
+        return False
+    provider = config.get("provider")
+    llama_provider = provider.get(provider_id) if isinstance(provider, dict) else None
+    options = llama_provider.get("options") if isinstance(llama_provider, dict) else None
+    models = llama_provider.get("models") if isinstance(llama_provider, dict) else None
+    model = models.get(model_id) if isinstance(models, dict) else None
+    limit = model.get("limit") if isinstance(model, dict) else None
+    model_ref = f"{provider_id}/{model_id}"
+    return bool(
+        config.get("model") == model_ref
+        and config.get("small_model") == model_ref
+        and isinstance(options, dict)
+        and options.get("baseURL") == base_url
+        and options.get("apiKey") == api_key
+        and isinstance(limit, dict)
+        and limit.get("context") == context_length
+    )
+
+
+def _update_opencode_config(
+    env: dict,
+    snapshot: dict,
+    model_id: str,
+    context_length: int,
+    display_name: str | None = None,
+) -> None:
+    """Update both OpenCode compatibility files and verify persisted routing."""
+    base_url, api_key = _opencode_route(env)
+    provider_id, route_model_id, route_display_name = _opencode_model_route(env, model_id)
+    display_name = route_display_name if route_model_id != model_id else (display_name or model_id)
+    model_ref = f"{provider_id}/{route_model_id}"
+
+    for path, previous in snapshot["files"].items():
+        if not previous.get("write"):
+            continue
+        source = previous.get("parsed") or snapshot["source"]
+        config = json.loads(json.dumps(source))
+        previous_model_ref = config.get("model")
+        config["model"] = model_ref
+        config["small_model"] = model_ref
+        config.setdefault("$schema", "https://opencode.ai/config.json")
+
+        providers = config.setdefault("provider", {})
+        if not isinstance(providers, dict):
+            providers = {}
+            config["provider"] = providers
+        provider = providers.setdefault(provider_id, {})
+        if not isinstance(provider, dict):
+            provider = {}
+            providers[provider_id] = provider
+        provider["npm"] = "@ai-sdk/openai-compatible"
+        provider["name"] = (
+            "ODS switchboard" if route_model_id == "ods/current" else "llama-server (local)"
+        )
+        options = provider.setdefault("options", {})
+        if not isinstance(options, dict):
+            options = {}
+            provider["options"] = options
+        options["baseURL"] = base_url
+        options["apiKey"] = api_key
+        models = provider.setdefault("models", {})
+        if not isinstance(models, dict):
+            models = {}
+            provider["models"] = models
+        if (
+            isinstance(previous_model_ref, str)
+            and previous_model_ref.startswith(f"{provider_id}/")
+        ):
+            previous_model_id = previous_model_ref.split("/", 1)[1]
+            if previous_model_id != route_model_id:
+                models.pop(previous_model_id, None)
+        model = models.setdefault(route_model_id, {})
+        if not isinstance(model, dict):
+            model = {}
+            models[route_model_id] = model
+        model["name"] = display_name
+        limit = model.setdefault("limit", {})
+        if not isinstance(limit, dict):
+            limit = {}
+            model["limit"] = limit
+        limit["context"] = context_length
+        limit["output"] = min(32768, context_length)
+
+        _atomic_write_json(path, config, 0o600)
+        try:
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Could not verify OpenCode config {path}: {exc}") from exc
+        if not _opencode_config_matches(
+            persisted, provider_id, route_model_id, base_url, api_key, context_length
+        ):
+            raise RuntimeError(f"OpenCode persisted model route is stale in {path}")
+
+
+def _restore_opencode_config(snapshot: dict) -> None:
+    """Restore exact OpenCode files after a failed downstream activation."""
+    for path, previous in snapshot["files"].items():
+        if previous.get("write") or previous.get("exists"):
+            _restore_text_file(path, previous)
+
+
+def _opencode_port() -> int:
+    raw = str(load_env(INSTALL_DIR / ".env").get("OPENCODE_PORT") or "3003")
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 3003
+    return port if 1 <= port <= 65535 else 3003
+
+
+def _opencode_user_service_env() -> dict[str, str]:
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        raise RuntimeError("The current platform does not expose a user id for OpenCode")
+    uid = getuid()
+    user_env = os.environ.copy()
+    user_env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    user_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    return user_env
+
+
+def _run_windows_opencode_control(action: str) -> bool:
+    """Inspect or restart only the ODS-owned Windows OpenCode web process."""
+    executable = Path.home() / ".opencode" / "bin" / "opencode.exe"
+    port = _opencode_port()
+    ps_env = os.environ.copy()
+    ps_env.update({
+        "ODS_OPENCODE_ACTION": action,
+        "ODS_OPENCODE_EXE": str(executable),
+        "ODS_OPENCODE_PORT": str(port),
+    })
+    script = r'''
+$ErrorActionPreference = "Stop"
+$action = $env:ODS_OPENCODE_ACTION
+$exe = $env:ODS_OPENCODE_EXE
+$port = [int]$env:ODS_OPENCODE_PORT
+
+function Get-ODSOpenCodeProcesses {
+    @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+        $_.ExecutablePath -and
+        $_.ExecutablePath.Equals($exe, [StringComparison]::OrdinalIgnoreCase) -and
+        $_.CommandLine -match '(?i)\b(web|serve)\b' -and
+        $_.CommandLine -match ('(?i)--port\s+' + [regex]::Escape([string]$port))
+    })
+}
+
+$owned = @(Get-ODSOpenCodeProcesses)
+if ($action -eq 'inspect') {
+    if ($owned.Count -gt 0) { 'true' } else { 'false' }
+    exit 0
+}
+if ($action -ne 'restart') { throw "Unsupported OpenCode action: $action" }
+if ($owned.Count -eq 0) { 'false'; exit 0 }
+foreach ($process in $owned) {
+    Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop
+}
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    if (@(Get-ODSOpenCodeProcesses).Count -eq 0) { break }
+    Start-Sleep -Milliseconds 500
+}
+if (@(Get-ODSOpenCodeProcesses).Count -ne 0) { throw 'Could not stop ODS OpenCode' }
+Start-Process -FilePath $exe `
+    -ArgumentList @('web', '--port', [string]$port, '--hostname', '127.0.0.1') `
+    -WindowStyle Hidden | Out-Null
+'true'
+'''
+    command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=ps_env,
+        )
+    except FileNotFoundError:
+        command[0] = "pwsh.exe"
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=ps_env,
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not {action} managed Windows OpenCode: {detail[:500]}")
+    value = result.stdout.strip().splitlines()[-1].casefold() if result.stdout.strip() else "false"
+    if value not in {"true", "false"}:
+        raise RuntimeError(f"Windows OpenCode control returned invalid state: {value!r}")
+    return value == "true"
+
+
+def _capture_managed_opencode_state() -> dict:
+    """Capture whether the ODS-managed OpenCode web process is active."""
+    system = platform.system()
+    if system == "Darwin":
+        getuid = getattr(os, "getuid", None)
+        if not callable(getuid):
+            return {"system": system, "active": False}
+        target = f"gui/{getuid()}/com.ods.opencode-web"
+        status = subprocess.run(
+            ["launchctl", "print", target],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if status.returncode != 0:
+            detail = (status.stderr or status.stdout or "").strip().casefold()
+            if "could not find service" in detail or "not found" in detail:
+                return {"system": system, "active": False, "target": target}
+            raise RuntimeError(f"Could not inspect managed OpenCode: {detail[:300]}")
+        return {"system": system, "active": True, "target": target}
+    elif system == "Linux":
+        user_env = _opencode_user_service_env()
+        status = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "opencode-web.service"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=user_env,
+        )
+        if status.returncode == 0:
+            return {"system": system, "active": True, "env": user_env}
+        if status.returncode in {3, 4}:
+            return {"system": system, "active": False, "env": user_env}
+        detail = (status.stderr or status.stdout or "").strip()
+        raise RuntimeError(f"Could not inspect managed OpenCode: {detail[:300]}")
+    elif system == "Windows":
+        return {"system": system, "active": _run_windows_opencode_control("inspect")}
+    return {"system": system, "active": False}
+
+
+def _wait_for_opencode_health(attempts: int = 30) -> None:
+    url = f"http://127.0.0.1:{_opencode_port()}/"
+    for attempt in range(attempts):
+        try:
+            request = urllib_request.Request(url, method="GET")
+            with urllib_request.urlopen(request, timeout=3) as response:
+                if 200 <= response.status < 500:
+                    return
+        except (OSError, urllib_error.URLError):
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(1)
+    raise RuntimeError(f"Managed OpenCode did not become healthy at {url}")
+
+
+def _restart_managed_opencode(state: dict | None = None) -> bool:
+    """Restart and prove the ODS-managed OpenCode Web UI when active."""
+    state = state or _capture_managed_opencode_state()
+    if not state.get("active"):
+        return False
+    system = str(state.get("system") or platform.system())
+    if system == "Darwin":
+        result = subprocess.run(
+            ["launchctl", "kickstart", "-k", str(state["target"])],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    elif system == "Linux":
+        result = subprocess.run(
+            ["systemctl", "--user", "restart", "opencode-web.service"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=state.get("env") or _opencode_user_service_env(),
+        )
+    elif system == "Windows":
+        if not _run_windows_opencode_control("restart"):
+            raise RuntimeError("Managed Windows OpenCode disappeared before restart")
+        _wait_for_opencode_health()
+        return True
+    else:
+        return False
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not restart managed OpenCode: {detail[:300]}")
+    _wait_for_opencode_health()
+    return True
+
+
+def _perplexica_config_url(env: dict) -> str:
+    """Return the Perplexica config endpoint reachable from this process."""
+    if os.environ.get("ODS_HOST_INSTALL_DIR"):
+        return "http://ods-perplexica:3000/api/config"
+    port = str(env.get("PERPLEXICA_PORT") or "3004").strip()
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        port = "3004"
+    return f"http://127.0.0.1:{port}/api/config"
+
+
+def _perplexica_http_json(url: str, payload: dict | None = None) -> dict:
+    """Read or update Perplexica's config API using only the stdlib."""
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib_request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    with urllib_request.urlopen(request, timeout=5) as response:
+        body = response.read().decode("utf-8")
+    if not body.strip():
+        return {}
+    parsed = json.loads(body)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Perplexica config API returned a non-object response")
+    return parsed
+
+
+def _capture_perplexica_config(
+    env: dict,
+    state: dict[str, bool] | None = None,
+) -> dict | None:
+    """Snapshot mutable Perplexica routing state when the service is running."""
+    state = state or _capture_container_state("ods-perplexica")
+    if not state["exists"]:
+        return None
+    if not state["running"]:
+        logger.info(
+            "Perplexica exists but is stopped; its next compose activation will "
+            "reconcile the model from the updated .env"
+        )
+        return None
+    url = _perplexica_config_url(env)
+    payload = _perplexica_http_json(url)
+    values = payload.get("values")
+    if not isinstance(values, dict):
+        raise RuntimeError("Perplexica config response is missing values")
+    required = ("modelProviders", "preferences")
+    if any(key not in values for key in required):
+        raise RuntimeError("Perplexica config is missing model provider preferences")
+    return {
+        "url": url,
+        "values": {key: values[key] for key in required},
+    }
+
+
+def _perplexica_model_route(
+    env: dict,
+    gguf_file: str,
+    lemonade_model_id: str = "",
+) -> tuple[str, str, str]:
+    """Return model, container-visible base URL, and key for Perplexica."""
+    if _normal_switchboard_mode(env) == "enabled":
+        api_key = str(env.get("LITELLM_KEY") or env.get("OPENAI_API_KEY") or "no-key")
+        return "ods/current", "http://litellm:4000/v1", api_key
+
+    runtime = str(
+        env.get("AMD_INFERENCE_RUNTIME")
+        or env.get("LLM_BACKEND")
+        or env.get("ODS_MODE")
+        or ""
+    ).strip().lower()
+    lemonade = runtime == "lemonade" or _is_windows_host_lemonade(env)
+    model = str(
+        lemonade_model_id
+        or (env.get("LEMONADE_MODEL") if lemonade else "")
+        or (f"extra.{gguf_file}" if lemonade else gguf_file)
+    ).strip()
+    if not model:
+        raise RuntimeError("Perplexica model route has an empty model ID")
+
+    if lemonade:
+        base_url = str(
+            env.get("HERMES_LLM_BASE_URL") or "http://litellm:4000/v1"
+        ).strip()
+    else:
+        base_url = str(env.get("LLM_API_URL") or "http://llama-server:8080").strip()
+    if not re.search(r"/(?:api/)?v1/?$", base_url, re.IGNORECASE):
+        base_url = f"{base_url.rstrip('/')}/v1"
+    api_key = str(env.get("LITELLM_KEY") or env.get("OPENAI_API_KEY") or "no-key")
+    return model, base_url, api_key
+
+
+def _post_perplexica_config(url: str, key: str, value: object) -> None:
+    _perplexica_http_json(url, {"key": key, "value": value})
+
+
+def _perplexica_config_matches(
+    values: dict,
+    model: str,
+    base_url: str,
+    api_key: str,
+) -> bool:
+    providers = values.get("modelProviders")
+    preferences = values.get("preferences")
+    if not isinstance(providers, list) or not isinstance(preferences, dict):
+        return False
+    provider = next(
+        (entry for entry in providers if isinstance(entry, dict) and entry.get("type") == "openai"),
+        None,
+    )
+    if provider is None:
+        return False
+    chat_models = provider.get("chatModels")
+    config = provider.get("config")
+    return bool(
+        isinstance(chat_models, list)
+        and any(
+            isinstance(entry, dict)
+            and (entry.get("key") == model or entry.get("name") == model)
+            for entry in chat_models
+        )
+        and isinstance(config, dict)
+        and config.get("baseURL") == base_url
+        and config.get("apiKey") == api_key
+        and preferences.get("defaultChatModel") == model
+        and preferences.get("defaultChatProvider") == provider.get("id")
+    )
+
+
+def _update_perplexica_model(
+    env: dict,
+    snapshot: dict,
+    *,
+    gguf_file: str,
+    lemonade_model_id: str = "",
+) -> None:
+    """Update and verify Perplexica after a successful runtime model swap."""
+    url = str(snapshot["url"])
+    values = json.loads(json.dumps(snapshot["values"]))
+    providers = values.get("modelProviders")
+    preferences = values.get("preferences")
+    if not isinstance(providers, list) or not isinstance(preferences, dict):
+        raise RuntimeError("Perplexica snapshot is missing routing state")
+    provider = next(
+        (entry for entry in providers if isinstance(entry, dict) and entry.get("type") == "openai"),
+        None,
+    )
+    if provider is None or not provider.get("id"):
+        raise RuntimeError("Perplexica has no configured OpenAI provider")
+
+    model, base_url, api_key = _perplexica_model_route(
+        env,
+        gguf_file,
+        lemonade_model_id,
+    )
+    provider["chatModels"] = [{"key": model, "name": model}]
+    provider_config = provider.get("config")
+    if not isinstance(provider_config, dict):
+        provider_config = {}
+        provider["config"] = provider_config
+    provider_config["baseURL"] = base_url
+    provider_config["apiKey"] = api_key
+    preferences["defaultChatModel"] = model
+    preferences["defaultChatProvider"] = provider["id"]
+
+    _post_perplexica_config(url, "modelProviders", providers)
+    _post_perplexica_config(url, "preferences", preferences)
+    verified = _perplexica_http_json(url).get("values")
+    if not isinstance(verified, dict) or not _perplexica_config_matches(
+        verified,
+        model,
+        base_url,
+        api_key,
+    ):
+        raise RuntimeError("Perplexica did not persist the active model route")
+
+
+def _perplexica_restored_snapshot_matches(verified: dict, expected: dict) -> bool:
+    """Return True when Perplexica's restored route still matches the snapshot."""
+    if all(verified.get(key) == expected.get(key) for key in ("modelProviders", "preferences")):
+        return True
+
+    preferences = expected.get("preferences")
+    providers = expected.get("modelProviders")
+    verified_preferences = verified.get("preferences")
+    verified_providers = verified.get("modelProviders")
+    if (
+        not isinstance(preferences, dict)
+        or not isinstance(providers, list)
+        or not isinstance(verified_preferences, dict)
+        or not isinstance(verified_providers, list)
+    ):
+        return False
+
+    expected_model = preferences.get("defaultChatModel")
+    expected_provider_id = preferences.get("defaultChatProvider")
+    if not expected_model or not expected_provider_id:
+        return False
+    if (
+        verified_preferences.get("defaultChatModel") != expected_model
+        or verified_preferences.get("defaultChatProvider") != expected_provider_id
+    ):
+        return False
+
+    expected_provider = next(
+        (
+            entry
+            for entry in providers
+            if isinstance(entry, dict)
+            and (
+                entry.get("id") == expected_provider_id
+                or (entry.get("type") == "openai" and entry.get("id") == expected_provider_id)
+            )
+        ),
+        None,
+    )
+    verified_provider = next(
+        (
+            entry
+            for entry in verified_providers
+            if isinstance(entry, dict) and entry.get("id") == expected_provider_id
+        ),
+        None,
+    )
+    if not isinstance(expected_provider, dict) or not isinstance(verified_provider, dict):
+        return False
+
+    expected_config = expected_provider.get("config") if isinstance(expected_provider.get("config"), dict) else {}
+    verified_config = verified_provider.get("config") if isinstance(verified_provider.get("config"), dict) else {}
+    for key in ("baseURL", "apiKey"):
+        if expected_config.get(key) != verified_config.get(key):
+            return False
+
+    verified_chat_models = verified_provider.get("chatModels")
+    if not isinstance(verified_chat_models, list):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and (entry.get("key") == expected_model or entry.get("name") == expected_model)
+        for entry in verified_chat_models
+    )
+
+
+def _restore_perplexica_config(snapshot: dict) -> None:
+    """Restore the Perplexica routing keys captured before model activation."""
+    url = str(snapshot["url"])
+    values = snapshot.get("values")
+    if not isinstance(values, dict):
+        raise RuntimeError("Perplexica rollback snapshot is invalid")
+    for key in ("modelProviders", "preferences"):
+        if key not in values:
+            raise RuntimeError(f"Perplexica rollback snapshot is missing {key}")
+        _post_perplexica_config(url, key, values[key])
+    verified = _perplexica_http_json(url).get("values")
+    if not isinstance(verified, dict) or not _perplexica_restored_snapshot_matches(verified, values):
+        raise RuntimeError("Perplexica rollback could not be verified")
+
+
+def _recreate_openclaw_if_present(
+    expected_state: dict[str, bool] | None = None,
+) -> bool:
+    """Recreate OpenClaw only when the optional service is already running."""
+    state = expected_state or _capture_container_state("ods-openclaw")
+    if not state["exists"]:
+        return False
+    if not state["running"]:
+        logger.info("Preserving stopped optional container ods-openclaw")
+        return False
+    current = _capture_container_state("ods-openclaw")
+    if not current["exists"] or not current["running"]:
+        raise RuntimeError("ods-openclaw stopped during model activation")
+    ok, error = docker_compose_recreate(["openclaw"])
+    if not ok:
+        raise RuntimeError(f"Could not recreate OpenClaw after model change: {error}")
+    return True
+
+
+def _verify_litellm_route(env: dict, *, model: str = "default") -> None:
+    """Prove one active LiteLLM public route can serve a completion."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", model):
+        raise RuntimeError("LiteLLM verification model alias is invalid")
+    host = "ods-litellm" if os.environ.get("ODS_HOST_INSTALL_DIR") else "127.0.0.1"
+    port = str(env.get("LITELLM_PORT") or "4000")
+    api_key = str(env.get("LITELLM_KEY") or env.get("LITELLM_MASTER_KEY") or "")
+    for attempt in range(12):
+        if _chat_completion_ready(host, port, model, "/v1", api_key):
+            return
+        if attempt < 11:
+            time.sleep(2)
+    raise RuntimeError(
+        f"LiteLLM did not serve a completion through the active {model} route"
+    )
+
+
+def _verify_openclaw_model_env(expected_model: str) -> None:
+    """Verify recreated OpenClaw received the active persisted model identity."""
+    result = subprocess.run(
+        [
+            "docker", "inspect", "--type", "container", "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}", "ods-openclaw",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not verify OpenClaw model environment: {detail[:300]}")
+    values = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+    actual_model = (
+        values.get("LEMONADE_MODEL")
+        or values.get("GGUF_FILE")
+        or values.get("LLM_MODEL")
+        or ""
+    )
+    if not _runtime_model_identity_matches(
+        actual_model,
+        model_id=expected_model,
+        gguf_file=expected_model,
+    ):
+        raise RuntimeError(
+            f"OpenClaw recreated with model {actual_model or '<empty>'}, expected {expected_model}"
+        )
+
+
+def _read_hermes_container_config() -> str:
+    if not _container_running("ods-hermes"):
+        raise RuntimeError("Hermes live config is host-inaccessible and ods-hermes is not running")
+    result = subprocess.run(
+        ["docker", "exec", "ods-hermes", "cat", "/opt/data/config.yaml"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not read Hermes live config in container: {detail[:300]}")
+    return result.stdout
+
+
+def _write_hermes_container_config(text: str) -> None:
+    script = (
+        "set -eu; target=/opt/data/config.yaml; tmp=/opt/data/.config.yaml.ods-$$; "
+        "owner=$(stat -c '%u:%g' \"$target\" 2>/dev/null || printf '10000:10000'); "
+        "mode=$(stat -c '%a' \"$target\" 2>/dev/null || printf '600'); "
+        "trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\"; chown \"$owner\" \"$tmp\"; "
+        "chmod \"$mode\" \"$tmp\"; mv -f \"$tmp\" \"$target\"; trap - EXIT"
+    )
+    result = subprocess.run(
+        ["docker", "exec", "-i", "--user", "0:0", "ods-hermes", "sh", "-c", script],
+        input=text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not write Hermes live config in container: {detail[:300]}")
+
+
+def _capture_inaccessible_hermes_config(*, exists: bool | None = None) -> dict:
+    # An absent extension can leave private UID-owned data behind. Preserve
+    # those bytes without pretending they are missing or were reconciled.
+    # Docker errors remain errors; a stopped-but-present consumer still needs
+    # its persisted route updated and cannot take this deferral path.
+    if not _container_exists("ods-hermes"):
+        logger.info("Deferring inaccessible Hermes config: optional container is absent")
+        return {
+            "exists": exists,
+            "text": None,
+            "bytes": None,
+            "mode": None,
+            "source": "deferred_absent",
+        }
+    return {
+        "exists": True,
+        "text": _read_hermes_container_config(),
+        "bytes": None,
+        "mode": None,
+        "uid": None,
+        "gid": None,
+        "source": "container",
+    }
+
+
+def _capture_hermes_live_config(path: Path) -> dict:
+    """Capture persisted Hermes config, falling back through its running container."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return {
+            "exists": False,
+            "text": None,
+            "bytes": None,
+            "mode": None,
+            "source": None,
+        }
+    except PermissionError as exc:
+        logger.info("Inspecting container-owned Hermes config through ods-hermes: %s", exc)
+        return _capture_inaccessible_hermes_config()
+    except OSError as exc:
+        raise RuntimeError(f"Could not inspect Hermes config {path}: {exc}") from exc
+    if stat_mod.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate symlinked Hermes config: {path}")
+    if not stat_mod.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"Refusing to mutate non-regular Hermes config: {path}")
+    try:
+        content = path.read_bytes()
+        return {
+            "exists": True,
+            "text": content.decode("utf-8"),
+            "bytes": content,
+            "mode": stat_mod.S_IMODE(metadata.st_mode),
+            "uid": metadata.st_uid,
+            "gid": metadata.st_gid,
+            "source": "host",
+        }
+    except PermissionError as exc:
+        logger.info("Reading container-owned Hermes config through ods-hermes: %s", exc)
+        return _capture_inaccessible_hermes_config(exists=True)
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Could not read Hermes config {path}: {exc}") from exc
+
+
+def _write_hermes_live_config(
+    path: Path,
+    text: str,
+    source: str | None,
+    mode: int | None = None,
+) -> None:
+    if source != "container":
+        try:
+            _atomic_write_text(path, text, mode)
+            return
+        except PermissionError as exc:
+            logger.info("Writing container-owned Hermes config through ods-hermes: %s", exc)
+    _write_hermes_container_config(text)
+
+
+def _remove_hermes_live_config(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to remove symlinked Hermes config: {path}")
+    try:
+        path.unlink(missing_ok=True)
+        return
+    except OSError as exc:
+        logger.info("Removing container-owned Hermes config through ods-hermes: %s", exc)
+    if not _container_running("ods-hermes"):
+        raise RuntimeError(
+            "Hermes live config was created during activation and cannot be removed safely"
+        )
+    result = subprocess.run(
+        [
+            "docker", "exec", "--user", "0:0", "ods-hermes",
+            "rm", "-f", "/opt/data/config.yaml",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not remove Hermes live config in container: {detail[:300]}")
+
+
+def _hermes_config_matches(
+    text: str,
+    model_name: str,
+    base_url: str | None,
+    context_length: int,
+) -> bool:
+    values = {}
+    in_model_block = False
+    for line in text.splitlines():
+        if re.match(r"^model:\s*(?:#.*)?$", line):
+            in_model_block = True
+            continue
+        if in_model_block and line and not line.startswith((" ", "\t", "#")):
+            break
+        if not in_model_block:
+            continue
+        match = re.match(r"^\s+(default|base_url|context_length):\s*(.*?)\s*$", line)
+        if not match:
+            continue
+        value = match.group(2).split(" #", 1)[0].strip().strip("'\"")
+        values[match.group(1)] = value
+
+    if values.get("default") != str(model_name):
+        return False
+    if base_url is not None and values.get("base_url") != str(base_url):
+        return False
+    try:
+        return int(values.get("context_length", "")) == int(context_length)
+    except (TypeError, ValueError):
+        return False
+
+
+def _verify_running_hermes_route(
+    model_name: str,
+    base_url: str | None,
+    context_length: int,
+) -> None:
+    text = _read_hermes_container_config()
+    if not _hermes_config_matches(text, model_name, base_url, context_length):
+        raise RuntimeError("Hermes restarted without the requested persisted model route")
+
+
+_HERMES_DASHBOARD_TOKEN_PROBE = r"""
+import re
+import sys
+import urllib.request
+
+try:
+    with urllib.request.urlopen("http://ods-hermes:9119", timeout=3) as response:
+        status = getattr(response, "status", 200)
+        body = response.read(8192).decode("utf-8", "replace")
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)
+
+if status >= 400:
+    print(f"Hermes dashboard returned HTTP {status}", file=sys.stderr)
+    sys.exit(2)
+
+if not re.search(r'window\.__HERMES_SESSION_TOKEN__\s*=\s*"[^"]+"', body):
+    print("Hermes dashboard token was not found", file=sys.stderr)
+    sys.exit(3)
+"""
+
+
+def _verify_hermes_dashboard_ready(
+    timeout_seconds: int = 90,
+    interval_seconds: int = 2,
+) -> None:
+    """Prove dashboard-api can reach Hermes's browser dashboard/token."""
+    interval_seconds = max(1, int(interval_seconds or 1))
+    attempts = max(1, int(timeout_seconds / interval_seconds))
+    last_detail = ""
+    for attempt in range(attempts):
+        try:
+            result = subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "ods-dashboard-api",
+                    "python",
+                    "-c",
+                    _HERMES_DASHBOARD_TOKEN_PROBE,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_detail = str(exc)
+        else:
+            if result.returncode == 0:
+                return
+            last_detail = (result.stderr or result.stdout or "").strip()
+        if attempt < attempts - 1:
+            time.sleep(interval_seconds)
+    detail = f": {last_detail[:300]}" if last_detail else ""
+    raise RuntimeError(f"Hermes dashboard did not become reachable after restart{detail}")
 
 
 def _normalize_key(value) -> str:
@@ -4442,18 +14679,24 @@ def _system_ram_gb() -> int:
 
 
 def _nvidia_vram_gb() -> float:
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-        if result.returncode == 0:
-            first = result.stdout.strip().splitlines()[0].strip()
-            return float(first) / 1024.0
-    except (IndexError, OSError, subprocess.TimeoutExpired, ValueError):
-        pass
+    nvidia_smi = _nvidia_smi_binary()
+    if not nvidia_smi:
+        return 0.0
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                [nvidia_smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if result.returncode == 0:
+                first = result.stdout.strip().splitlines()[0].strip()
+                return float(first) / 1024.0
+        except (IndexError, OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+        if attempt == 0:
+            time.sleep(0.25)
     return 0.0
 
 
@@ -4466,9 +14709,31 @@ def _select_runtime_profile(model: dict, env: dict) -> dict | None:
     host_arch = _normalize_host_arch(platform.machine())
     vram_gb = _nvidia_vram_gb() if backend == "nvidia" else 0.0
     try:
-        ram_gb = int(env.get("SYSTEM_RAM_GB") or 0) or _system_ram_gb()
+        configured_ram_gb = int(env.get("SYSTEM_RAM_GB") or 0)
     except (TypeError, ValueError):
-        ram_gb = _system_ram_gb()
+        configured_ram_gb = 0
+    live_ram_gb = _system_ram_gb()
+    # Installer detection can record the Windows host's physical RAM while a
+    # WSL runtime is intentionally capped lower. Profile eligibility must use
+    # the memory the host agent can actually address or model activation can
+    # select a profile that is valid for the host but OOMs inside WSL.
+    ram_limits = [value for value in (configured_ram_gb, live_ram_gb) if value > 0]
+    ram_gb = min(ram_limits) if ram_limits else 0
+    if backend == "nvidia" and vram_gb <= 0:
+        needs_vram_probe = any(
+            isinstance(profile, dict)
+            and _normalize_key(profile.get("backend")) in {"", "nvidia"}
+            and (
+                profile.get("vram_min_gb") is not None
+                or profile.get("vram_max_gb") is not None
+            )
+            for profile in profiles
+        )
+        if needs_vram_probe:
+            raise RuntimeError(
+                "NVIDIA VRAM could not be determined; refusing an unprofiled "
+                "model activation"
+            )
     for profile in profiles:
         if not isinstance(profile, dict):
             continue
@@ -4497,26 +14762,85 @@ def _select_runtime_profile(model: dict, env: dict) -> dict | None:
     return None
 
 
+def _stop_macos_native_llama_server(pid_file: Path) -> None:
+    """Stop only the PID-file-owned native llama-server process."""
+    if not pid_file.exists():
+        return
+    try:
+        old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if old_pid <= 1:
+            raise OSError("invalid llama-server PID")
+        try:
+            ps_result = subprocess.run(
+                ["ps", "-p", str(old_pid), "-o", "comm="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if ps_result.returncode != 0 or "llama" not in ps_result.stdout.lower():
+                raise OSError("PID is not llama-server")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise OSError("stale llama-server PID") from exc
+
+        os.kill(old_pid, signal.SIGTERM)
+        for _ in range(20):
+            try:
+                os.kill(old_pid, 0)
+                time.sleep(0.5)
+            except OSError:
+                break
+        else:
+            os.kill(old_pid, signal.SIGKILL)
+    except (ValueError, OSError):
+        pass
+    finally:
+        pid_file.unlink(missing_ok=True)
+
+
+def _restart_macos_native_llama_server(
+    env_path: Path,
+    llama_bin: Path,
+    llama_log: Path,
+    pid_file: Path,
+) -> None:
+    """Restart native inference with bridge lifecycle ordering preserved."""
+    # Validate the installed shared manager before taking down a healthy
+    # listener. The actual bridge mutation must happen after shutdown so a
+    # direct-bound listener cannot collide with a newly recreated bridge.
+    _require_macos_bridge_manager(env_path)
+    _stop_macos_native_llama_server(pid_file)
+    _configure_macos_llm_bridge(env_path)
+    _launch_native_llama_server(env_path, llama_bin, llama_log, pid_file)
+
+
 def _launch_native_llama_server(env_path: Path, llama_bin: Path, llama_log: Path, pid_file: Path):
     """Launch the native (Metal) llama-server process and write its PID file.
 
-    Reads the current .env for GGUF_FILE, CTX_SIZE, and LLAMA_REASONING so
-    the caller only needs to ensure .env is up-to-date before calling.
+    Reads the current .env for model and llama.cpp runtime settings so the
+    caller only needs to ensure .env is up-to-date before calling.
     """
     env = load_env(env_path)
     gguf_file = env.get("GGUF_FILE", "")
     ctx_size = env.get("CTX_SIZE", "32768")
+    gpu_layers = env.get("N_GPU_LAYERS", "").strip() or "auto"
     model_path = INSTALL_DIR / "data" / "models" / gguf_file
     reasoning = env.get("LLAMA_REASONING", "off")
     reasoning_fmt = {"off": "none", "on": "deepseek"}.get(reasoning, reasoning)
     # Honour the unified BIND_ADDRESS knob (PR #964); empty/missing → loopback.
     bind_addr = env.get("BIND_ADDRESS", "").strip() or "127.0.0.1"
+    _disable_conflicting_macos_bridge(env, bind_addr, _MACOS_LLM_BRIDGE_LABEL)
+    port = (
+        env.get("ODS_NATIVE_LLAMA_PORT")
+        or env.get("AMD_INFERENCE_PORT")
+        or env.get("OLLAMA_PORT")
+        or "8080"
+    )
     args = [
         str(llama_bin),
-        "--host", bind_addr, "--port", "8080",
+        "--host", bind_addr, "--port", str(port),
         "--model", str(model_path),
         "--ctx-size", ctx_size,
-        "--n-gpu-layers", "999",
+        "--n-gpu-layers", gpu_layers,
         "--parallel", env.get("LLAMA_PARALLEL", "1"),
         "--reasoning-format", reasoning_fmt,
         "--metrics",
@@ -4536,10 +14860,18 @@ def _launch_native_llama_server(env_path: Path, llama_bin: Path, llama_log: Path
             args.extend([flag, value])
     if _normalize_key(env.get("LLAMA_ARG_NO_CACHE_PROMPT")) not in {"", "0", "false", "off", "no"}:
         args.append("--no-cache-prompt")
+    llama_log.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    popen_kwargs = {}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if platform.system().lower() == "windows" and creationflags:
+        popen_kwargs["creationflags"] = creationflags
     with open(llama_log, "a") as log_f:
         proc = subprocess.Popen(
             args,
             stdout=log_f, stderr=log_f,
+            cwd=str(INSTALL_DIR),
+            **popen_kwargs,
         )
     pid_file.write_text(str(proc.pid), encoding="utf-8")
     logger.info("Native llama-server launched (pid %d, model %s)", proc.pid, gguf_file)
@@ -4573,188 +14905,550 @@ def _compose_restart_llama_server(env: dict):
                 f"{(result.stderr or '').strip()[:300]}"
             )
 
-    if gpu_backend == "amd":
-        # Lemonade reads models.ini on boot, so stop + up preserves the named
-        # cache volumes while ensuring the fresh config is picked up.
-        if compose_flags:
-            _run(["docker", "compose"] + compose_flags + ["stop", "llama-server"], 120)
-            _run(["docker", "compose"] + compose_flags + ["up", "-d", "llama-server"], 300)
-        else:
-            _run(["docker", "stop", "ods-llama-server"], 120)
-            _run(["docker", "start", "ods-llama-server"], 300)
+    if compose_flags:
+        # One forced recreation is idempotent when the candidate container has
+        # already exited, and refreshes Docker Desktop bind-mount inodes after
+        # the transaction atomically replaces models.ini or other config files.
+        # A strict stop followed by a non-forced up can make rollback fail on
+        # an already-stopped candidate or reuse a stale bind mount.
+        _run(
+            ["docker", "compose"]
+            + compose_flags
+            + [
+                "up",
+                "-d",
+                "--force-recreate",
+                "--no-deps",
+                "llama-server",
+            ],
+            300,
+        )
     else:
-        # llama.cpp: recreate to pick up new GGUF_FILE from .env
-        if compose_flags:
-            _run(["docker", "compose"] + compose_flags + ["stop", "llama-server"], 120)
-            _run(["docker", "compose"] + compose_flags + ["up", "-d", "llama-server"], 300)
-        else:
-            # No compose flags — cannot use compose.  Fall back to
-            # inspect-and-recreate, which picks up GGUF_FILE from .env.
-            # docker start alone re-uses the old container command.
-            logger.warning("No .compose-flags file — using container recreation fallback")
-            _recreate_llama_server(env)
+        # No compose flags — cannot use compose. Fall back to the inspected
+        # container recreation path, which applies the current model, context,
+        # GPU assignment, and bind mounts even when the old container exited.
+        logger.warning(
+            "No .compose-flags file — using container recreation fallback"
+        )
+        _recreate_llama_server(env)
 
     logger.info("llama-server restarted via compose (backend: %s)", gpu_backend)
 
 
-def _recreate_llama_server(env: dict, override_image: str = ""):
-    """Recreate llama-server container with updated model from .env.
+def _as_argv(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    if isinstance(value, str) and value:
+        return [value]
+    return []
 
-    Instead of docker compose (which breaks relative volume mounts when
-    run from inside a container), we inspect the existing container and
-    create a new one with the same config but updated --model and --ctx-size.
 
-    If override_image is set, use that image instead of the existing one
-    (e.g., Gemma 4 models need a different llama.cpp build).
-    """
-    container = "ods-llama-server"
-    gguf_file = env.get("GGUF_FILE", "")
-    ctx_size = env.get("CTX_SIZE", "32768")
+def _refresh_llamacpp_passthrough(value: str, env: dict) -> str:
+    """Refresh model-swap flags embedded in Lemonade's --llamacpp-args."""
+    replacements = {}
+    if "LLAMA_ARG_SPLIT_MODE" in env:
+        replacements["--split-mode"] = str(env.get("LLAMA_ARG_SPLIT_MODE") or "none")
+    if "LLAMA_ARG_TENSOR_SPLIT" in env:
+        replacements["--tensor-split"] = str(env.get("LLAMA_ARG_TENSOR_SPLIT") or "").strip()
+    if not replacements:
+        return value
 
-    # Get existing container config for image, mounts, env, ports, etc.
-    result = subprocess.run(
-        ["docker", "inspect", container],
-        capture_output=True, text=True, timeout=30,
-    )
-    if result.returncode != 0:
-        logger.error("Failed to inspect %s: %s", container, result.stderr)
-        return
+    try:
+        arguments = shlex.split(value)
+    except ValueError:
+        return value
 
-    config = json.loads(result.stdout)[0]
+    refreshed = []
+    seen = set()
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        matched = False
+        for flag, replacement in replacements.items():
+            if argument == flag:
+                seen.add(flag)
+                if replacement:
+                    refreshed.extend([flag, replacement])
+                index += 2 if index + 1 < len(arguments) else 1
+                matched = True
+                break
+            if argument.startswith(f"{flag}="):
+                seen.add(flag)
+                if replacement:
+                    refreshed.extend([flag, replacement])
+                index += 1
+                matched = True
+                break
+        if not matched:
+            refreshed.append(argument)
+            index += 1
 
-    # Build new command: replace --model and --ctx-size values
-    old_cmd = config["Config"]["Cmd"] or []
-    new_cmd = []
-    skip_next = False
-    for i, arg in enumerate(old_cmd):
-        if skip_next:
-            skip_next = False
+    for flag, replacement in replacements.items():
+        if flag not in seen and replacement:
+            refreshed.extend([flag, replacement])
+    return shlex.join(refreshed)
+
+
+def _refresh_llama_cmd(command: list[str], env: dict) -> list[str]:
+    replacements = {
+        "--model": f"/models/{env.get('GGUF_FILE', '')}",
+        "--ctx-size": str(env.get("CTX_SIZE") or env.get("MAX_CONTEXT") or "32768"),
+        "--parallel": str(env.get("LLAMA_PARALLEL") or "1"),
+    }
+    refreshed = []
+    index = 0
+    while index < len(command):
+        argument = command[index]
+        if argument == "--llamacpp-args" and index + 1 < len(command):
+            refreshed.extend(
+                [
+                    argument,
+                    _refresh_llamacpp_passthrough(str(command[index + 1]), env),
+                ]
+            )
+            index += 2
             continue
-        if arg == "--model" and i + 1 < len(old_cmd):
-            new_cmd.append("--model")
-            new_cmd.append(f"/models/{gguf_file}")
-            skip_next = True
-        elif arg == "--ctx-size" and i + 1 < len(old_cmd):
-            new_cmd.append("--ctx-size")
-            new_cmd.append(ctx_size)
-            skip_next = True
-        elif arg == "--parallel" and i + 1 < len(old_cmd):
-            new_cmd.append("--parallel")
-            new_cmd.append(env.get("LLAMA_PARALLEL", "1"))
-            skip_next = True
-        else:
-            new_cmd.append(arg)
+        if argument.startswith("--llamacpp-args="):
+            value = argument.split("=", 1)[1]
+            refreshed.append(
+                f"--llamacpp-args={_refresh_llamacpp_passthrough(value, env)}"
+            )
+            index += 1
+            continue
+        matched = False
+        for flag, replacement in replacements.items():
+            if argument == flag and index + 1 < len(command):
+                refreshed.extend([flag, replacement])
+                index += 2
+                matched = True
+                break
+            if argument.startswith(f"{flag}="):
+                refreshed.append(f"{flag}={replacement}")
+                index += 1
+                matched = True
+                break
+        if not matched:
+            refreshed.append(argument)
+            index += 1
+    return refreshed
 
-    image = override_image or config["Config"]["Image"]
-    host_config = config["HostConfig"]
 
-    # Stop and remove old container
-    subprocess.run(["docker", "stop", container], capture_output=True, timeout=120)
-    subprocess.run(["docker", "rm", container], capture_output=True, timeout=30)
+def _device_request_cli_value(request: dict) -> str | None:
+    capabilities = request.get("Capabilities") or []
+    flat_capabilities = [
+        str(capability)
+        for capability_set in capabilities
+        if isinstance(capability_set, list)
+        for capability in capability_set
+    ]
+    if request.get("Driver") not in {None, "", "nvidia"} and "gpu" not in flat_capabilities:
+        return None
 
-    # Build docker run command from inspected config
+    device_ids = [str(device_id) for device_id in (request.get("DeviceIDs") or [])]
+    count = request.get("Count")
+    options = request.get("Options") or {}
+    only_default_capability = not flat_capabilities or flat_capabilities == ["gpu"]
+    if not device_ids and count == -1 and not options and only_default_capability:
+        return "all"
+    if not device_ids and isinstance(count, int) and count >= 0 and not options and only_default_capability:
+        return str(count)
+
+    fields = []
+    driver = str(request.get("Driver") or "").strip()
+    if driver:
+        fields.append(f"driver={driver}")
+    if device_ids:
+        fields.append(f"device={','.join(device_ids)}")
+    elif isinstance(count, int):
+        fields.append(f"count={'all' if count == -1 else count}")
+    if flat_capabilities:
+        fields.append(f"capabilities={','.join(flat_capabilities)}")
+    for key, value in sorted(options.items()):
+        fields.append(f"{key}={value}")
+    return f'"{",".join(fields)}"' if fields else None
+
+
+def _append_network_settings(
+    argv: list[str],
+    network_name: str,
+    network: dict,
+    container: str,
+    hostname: str,
+) -> None:
+    argv.extend(["--network", network_name])
+    aliases = []
+    for alias in network.get("Aliases") or []:
+        if alias and alias not in {container, hostname} and alias not in aliases:
+            aliases.append(alias)
+    if "llama-server" not in aliases:
+        aliases.append("llama-server")
+    for alias in aliases:
+        argv.extend(["--network-alias", str(alias)])
+
+
+def _llama_recreate_argv(
+    inspect_config: dict,
+    env: dict,
+    image: str,
+    container: str,
+) -> tuple[list[str], list[list[str]]]:
+    """Translate runtime-relevant inspect state into docker CLI argv."""
+    container_config = inspect_config.get("Config") or {}
+    host_config = inspect_config.get("HostConfig") or {}
     run_cmd = ["docker", "run", "-d", "--name", container]
 
-    # Restart policy
-    restart = host_config.get("RestartPolicy", {})
-    if restart.get("Name"):
-        run_cmd += ["--restart", restart["Name"]]
+    restart = host_config.get("RestartPolicy") or {}
+    restart_name = str(restart.get("Name") or "")
+    if restart_name:
+        maximum_retry = int(restart.get("MaximumRetryCount") or 0)
+        restart_value = (
+            f"{restart_name}:{maximum_retry}"
+            if restart_name == "on-failure" and maximum_retry > 0
+            else restart_name
+        )
+        run_cmd.extend(["--restart", restart_value])
 
-    # Network + aliases (compose sets service name as alias, e.g. "llama-server")
-    # Other containers (LiteLLM, Open WebUI) reference "llama-server" by
-    # the compose service name, so we must preserve it as a network alias.
-    networks = config.get("NetworkSettings", {}).get("Networks", {})
-    for net_name, net_cfg in networks.items():
-        run_cmd += ["--network", net_name]
-        # Restore aliases from the compose config
-        for alias in (net_cfg.get("Aliases") or []):
-            if alias != container and alias != config["Config"].get("Hostname", ""):
-                run_cmd += ["--network-alias", alias]
-        # Always ensure the compose service name is an alias
-        run_cmd += ["--network-alias", "llama-server"]
-        break  # Use the first network
+    networks = (inspect_config.get("NetworkSettings") or {}).get("Networks") or {}
+    network_items = list(networks.items())
+    hostname = str(container_config.get("Hostname") or "")
+    if network_items:
+        first_name, first_network = network_items[0]
+        _append_network_settings(
+            run_cmd,
+            first_name,
+            first_network or {},
+            container,
+            hostname,
+        )
+    else:
+        network_mode = str(host_config.get("NetworkMode") or "")
+        if network_mode and network_mode not in {"default", "bridge"}:
+            run_cmd.extend(["--network", network_mode])
 
-    # Ports
-    port_bindings = host_config.get("PortBindings") or {}
-    for container_port, bindings in port_bindings.items():
-        if bindings:
-            for b in bindings:
-                host_ip = b.get("HostIp", "")
-                host_port = b.get("HostPort", "")
-                if host_ip:
-                    run_cmd += ["-p", f"{host_ip}:{host_port}:{container_port}"]
-                else:
-                    run_cmd += ["-p", f"{host_port}:{container_port}"]
+    for container_port, bindings in (host_config.get("PortBindings") or {}).items():
+        for binding in bindings or []:
+            host_ip = str(binding.get("HostIp") or "")
+            host_port = str(binding.get("HostPort") or "")
+            if ":" in host_ip and not host_ip.startswith("["):
+                host_ip = f"[{host_ip}]"
+            published = ":".join(
+                part for part in (host_ip, host_port, str(container_port)) if part
+            )
+            run_cmd.extend(["-p", published])
+    for container_port in (container_config.get("ExposedPorts") or {}):
+        run_cmd.extend(["--expose", str(container_port)])
 
-    # Volumes/Bind mounts
-    for mount in config.get("Mounts", []):
-        src = mount.get("Source", "")
-        dst = mount.get("Destination", "")
-        mode = "ro" if mount.get("RW") is False else "rw"
-        if src and dst:
-            run_cmd += ["-v", f"{src}:{dst}:{mode}"]
+    binds = host_config.get("Binds") or []
+    if binds:
+        for binding in binds:
+            run_cmd.extend(["-v", str(binding)])
+    else:
+        for mount in inspect_config.get("Mounts") or []:
+            source = mount.get("Name") if mount.get("Type") == "volume" else mount.get("Source")
+            destination = mount.get("Destination")
+            if source and destination:
+                mode = "ro" if mount.get("RW") is False else "rw"
+                run_cmd.extend(["-v", f"{source}:{destination}:{mode}"])
+    for destination, options in (host_config.get("Tmpfs") or {}).items():
+        value = str(destination)
+        if options:
+            value += f":{options}"
+        run_cmd.extend(["--tmpfs", value])
+    for source in host_config.get("VolumesFrom") or []:
+        run_cmd.extend(["--volumes-from", str(source)])
 
-    # Environment variables
-    replacement_env = {
-        key: value
-        for key, value in env.items()
-        if key.startswith("LLAMA_ARG_") or key in {"LLAMA_PARALLEL", "LLAMA_REASONING", "GGUF_FILE", "LLM_MODEL", "CTX_SIZE", "MAX_CONTEXT"}
+    replacement_keys = {
+        "LLAMA_PARALLEL", "LLAMA_REASONING", "GGUF_FILE", "LLM_MODEL",
+        "CTX_SIZE", "MAX_CONTEXT", "LLAMA_SERVER_IMAGE",
+        "ROCR_VISIBLE_DEVICES", "LLAMA_SERVER_GPU_INDICES",
+        "HSA_OVERRIDE_GFX_VERSION", "LEMONADE_LLAMACPP_ROCM_BIN",
     }
+    replacement_env = {
+        key: str(value)
+        for key, value in env.items()
+        if key.startswith("LLAMA_ARG_") or key in replacement_keys
+    }
+    if str(env.get("GPU_BACKEND") or "").lower() == "nvidia":
+        visible_devices = str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+        if visible_devices:
+            replacement_env["NVIDIA_VISIBLE_DEVICES"] = visible_devices
+    elif str(env.get("GPU_BACKEND") or "").lower() == "amd":
+        for key in (
+            "ROCR_VISIBLE_DEVICES",
+            "LLAMA_SERVER_GPU_INDICES",
+            "HSA_OVERRIDE_GFX_VERSION",
+            "LEMONADE_LLAMACPP_ROCM_BIN",
+        ):
+            if key in env:
+                replacement_env[key] = str(env.get(key) or "")
     seen_env_keys = set()
-    for e in (config["Config"].get("Env") or []):
-        key = e.split("=", 1)[0]
+    for entry in container_config.get("Env") or []:
+        key = str(entry).split("=", 1)[0]
         if key in replacement_env:
-            run_cmd += ["-e", f"{key}={replacement_env[key]}"]
+            run_cmd.extend(["-e", f"{key}={replacement_env[key]}"])
             seen_env_keys.add(key)
-        elif key.startswith("LLAMA_ARG_") or key in {"LLAMA_PARALLEL"}:
+        elif key.startswith("LLAMA_ARG_") or key in replacement_keys:
             continue
         else:
-            run_cmd += ["-e", e]
+            run_cmd.extend(["-e", str(entry)])
     for key, value in replacement_env.items():
         if key not in seen_env_keys:
-            run_cmd += ["-e", f"{key}={value}"]
+            run_cmd.extend(["-e", f"{key}={value}"])
 
-    # Extra hosts
-    for eh in (host_config.get("ExtraHosts") or []):
-        run_cmd += ["--add-host", eh]
+    scalar_options = (
+        ("User", "--user"),
+        ("WorkingDir", "--workdir"),
+        ("Domainname", "--domainname"),
+        ("StopSignal", "--stop-signal"),
+    )
+    for config_key, flag in scalar_options:
+        value = container_config.get(config_key)
+        if value:
+            run_cmd.extend([flag, str(value)])
+    stop_timeout = container_config.get("StopTimeout")
+    if isinstance(stop_timeout, int) and stop_timeout > 0:
+        run_cmd.extend(["--stop-timeout", str(stop_timeout)])
+    if hostname:
+        run_cmd.extend(["--hostname", hostname])
+    if container_config.get("Tty"):
+        run_cmd.append("--tty")
+    if container_config.get("OpenStdin"):
+        run_cmd.append("--interactive")
+    for key, value in (container_config.get("Labels") or {}).items():
+        run_cmd.extend(["--label", f"{key}={value}"])
+    healthcheck = container_config.get("Healthcheck") or {}
+    health_test = _as_argv(healthcheck.get("Test"))
+    if health_test == ["NONE"]:
+        run_cmd.append("--no-healthcheck")
+    elif health_test and health_test[0] in {"CMD", "CMD-SHELL"} and len(health_test) > 1:
+        health_command = (
+            health_test[1]
+            if health_test[0] == "CMD-SHELL"
+            else shlex.join(health_test[1:])
+        )
+        run_cmd.extend(["--health-cmd", health_command])
+        for key, flag in (
+            ("Interval", "--health-interval"),
+            ("Timeout", "--health-timeout"),
+            ("StartPeriod", "--health-start-period"),
+        ):
+            value = healthcheck.get(key)
+            if isinstance(value, int) and value > 0:
+                run_cmd.extend([flag, f"{value}ns"])
+        retries = healthcheck.get("Retries")
+        if isinstance(retries, int) and retries > 0:
+            run_cmd.extend(["--health-retries", str(retries)])
 
-    # GPU (device requests)
-    for dr in (host_config.get("DeviceRequests") or []):
-        if dr.get("Driver") == "" or "gpu" in (dr.get("Capabilities") or [[]])[0]:
-            count = dr.get("Count", 0)
-            device_ids = dr.get("DeviceIDs") or []
-            if device_ids:
-                run_cmd += ["--gpus", f'device={",".join(device_ids)}']
-            elif count == -1:
-                run_cmd += ["--gpus", "all"]
-            else:
-                run_cmd += ["--gpus", str(count)]
+    for host in host_config.get("ExtraHosts") or []:
+        run_cmd.extend(["--add-host", str(host)])
+    for link in host_config.get("Links") or []:
+        run_cmd.extend(["--link", str(link)])
+    for device in host_config.get("Devices") or []:
+        source = device.get("PathOnHost")
+        destination = device.get("PathInContainer") or source
+        permissions = device.get("CgroupPermissions") or "rwm"
+        if source and destination:
+            run_cmd.extend(["--device", f"{source}:{destination}:{permissions}"])
+    for group in host_config.get("GroupAdd") or []:
+        run_cmd.extend(["--group-add", str(group)])
+    if (
+        str(env.get("GPU_BACKEND") or "").lower() == "nvidia"
+        and str(env.get("LLAMA_SERVER_GPU_UUIDS") or "").strip()
+    ):
+        # Grant the NVIDIA runtime access to the newly planned subset. The
+        # NVIDIA_VISIBLE_DEVICES environment value above performs the actual
+        # UUID restriction; preserving an old DeviceIDs request here could
+        # prevent a newly added GPU from entering the container.
+        run_cmd.extend(["--gpus", "all"])
+    else:
+        for request in host_config.get("DeviceRequests") or []:
+            value = _device_request_cli_value(request)
+            if value:
+                run_cmd.extend(["--gpus", value])
 
-    # Security options
-    for so in (host_config.get("SecurityOpt") or []):
-        run_cmd += ["--security-opt", so]
+    for capability in host_config.get("CapAdd") or []:
+        run_cmd.extend(["--cap-add", str(capability)])
+    for capability in host_config.get("CapDrop") or []:
+        run_cmd.extend(["--cap-drop", str(capability)])
+    for option in host_config.get("SecurityOpt") or []:
+        run_cmd.extend(["--security-opt", str(option)])
+    for rule in host_config.get("DeviceCgroupRules") or []:
+        run_cmd.extend(["--device-cgroup-rule", str(rule)])
+    if host_config.get("Privileged"):
+        run_cmd.append("--privileged")
+    if host_config.get("ReadonlyRootfs"):
+        run_cmd.append("--read-only")
+    if host_config.get("Init"):
+        run_cmd.append("--init")
+    if host_config.get("AutoRemove"):
+        run_cmd.append("--rm")
 
-    # Logging
-    log_config = host_config.get("LogConfig", {})
+    host_scalar_options = (
+        ("Runtime", "--runtime"),
+        ("IpcMode", "--ipc"),
+        ("PidMode", "--pid"),
+        ("UTSMode", "--uts"),
+        ("UsernsMode", "--userns"),
+        ("CgroupnsMode", "--cgroupns"),
+        ("CgroupParent", "--cgroup-parent"),
+        ("CpusetCpus", "--cpuset-cpus"),
+        ("CpusetMems", "--cpuset-mems"),
+    )
+    for config_key, flag in host_scalar_options:
+        value = host_config.get(config_key)
+        if value and value not in {"default", "private"}:
+            run_cmd.extend([flag, str(value)])
+    numeric_options = (
+        ("Memory", "--memory"),
+        ("MemoryReservation", "--memory-reservation"),
+        ("MemorySwap", "--memory-swap"),
+        ("CpuShares", "--cpu-shares"),
+        ("PidsLimit", "--pids-limit"),
+        ("ShmSize", "--shm-size"),
+        ("OomScoreAdj", "--oom-score-adj"),
+    )
+    for config_key, flag in numeric_options:
+        value = host_config.get(config_key)
+        if isinstance(value, int) and value != 0:
+            run_cmd.extend([flag, str(value)])
+    nano_cpus = host_config.get("NanoCpus")
+    if isinstance(nano_cpus, int) and nano_cpus > 0:
+        run_cmd.extend(["--cpus", f"{nano_cpus / 1_000_000_000:g}"])
+    if host_config.get("OomKillDisable"):
+        run_cmd.append("--oom-kill-disable")
+    for key, value in (host_config.get("Sysctls") or {}).items():
+        run_cmd.extend(["--sysctl", f"{key}={value}"])
+    for limit in host_config.get("Ulimits") or []:
+        name = limit.get("Name")
+        soft = limit.get("Soft")
+        hard = limit.get("Hard")
+        if name and soft is not None and hard is not None:
+            run_cmd.extend(["--ulimit", f"{name}={soft}:{hard}"])
+    for server in host_config.get("Dns") or []:
+        run_cmd.extend(["--dns", str(server)])
+    for search in host_config.get("DnsSearch") or []:
+        run_cmd.extend(["--dns-search", str(search)])
+    for option in host_config.get("DnsOptions") or []:
+        run_cmd.extend(["--dns-option", str(option)])
+
+    log_config = host_config.get("LogConfig") or {}
     if log_config.get("Type"):
-        run_cmd += ["--log-driver", log_config["Type"]]
-        for k, v in (log_config.get("Config") or {}).items():
-            run_cmd += ["--log-opt", f"{k}={v}"]
+        run_cmd.extend(["--log-driver", str(log_config["Type"])])
+        for key, value in (log_config.get("Config") or {}).items():
+            run_cmd.extend(["--log-opt", f"{key}={value}"])
 
-    # Entrypoint (AMD Lemonade overrides this in compose)
-    entrypoint = config["Config"].get("Entrypoint")
+    entrypoint = _as_argv(container_config.get("Entrypoint"))
     if entrypoint:
-        run_cmd += ["--entrypoint", entrypoint[0]]
-
-    # Image and command
+        run_cmd.extend(["--entrypoint", entrypoint[0]])
     run_cmd.append(image)
-    run_cmd.extend(new_cmd)
+    run_cmd.extend(entrypoint[1:])
+    run_cmd.extend(_refresh_llama_cmd(_as_argv(container_config.get("Cmd")), env))
 
-    logger.info("Recreating llama-server: %s with model %s", image, gguf_file)
-    result = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60)
-    if result.returncode != 0:
-        logger.error("Failed to create llama-server: %s", result.stderr)
-        raise RuntimeError(f"docker run failed: {result.stderr[-500:]}")
+    connect_commands = []
+    for network_name, network in network_items[1:]:
+        connect = ["docker", "network", "connect"]
+        for alias in network.get("Aliases") or []:
+            if alias and alias not in {container, hostname}:
+                connect.extend(["--alias", str(alias)])
+        if "llama-server" not in (network.get("Aliases") or []):
+            connect.extend(["--alias", "llama-server"])
+        connect.extend([network_name, container])
+        connect_commands.append(connect)
+    return run_cmd, connect_commands
+
+
+def _recreate_llama_server(env: dict, override_image: str = ""):
+    """Transactionally recreate llama-server from its inspected runtime state."""
+    container = "ods-llama-server"
+    inspect_result = subprocess.run(
+        ["docker", "inspect", container],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if inspect_result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to inspect {container}: {(inspect_result.stderr or '').strip()[-500:]}"
+        )
+    try:
+        inspect_config = json.loads(inspect_result.stdout)[0]
+    except (IndexError, json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(f"Docker returned invalid inspect data for {container}") from exc
+
+    image = override_image or (inspect_config.get("Config") or {}).get("Image")
+    if not image:
+        raise RuntimeError(f"Docker inspect did not report an image for {container}")
+    run_cmd, connect_commands = _llama_recreate_argv(
+        inspect_config,
+        env,
+        str(image),
+        container,
+    )
+
+    backup = f"{container}-ods-rollback-{os.getpid()}"
+
+    def _checked(argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"{' '.join(argv[:3])} failed: {detail[-500:]}")
+        return result
+
+    def _best_effort(argv: list[str], timeout: int) -> subprocess.CompletedProcess | None:
+        try:
+            return subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Best-effort Docker recovery command failed (%s): %s", argv, exc)
+            return None
+
+    _checked(["docker", "stop", container], 120)
+    try:
+        _checked(["docker", "rename", container, backup], 30)
+    except Exception as rename_exc:
+        try:
+            _checked(["docker", "start", container], 120)
+        except Exception as restart_exc:
+            raise RuntimeError(
+                f"Could not stage or restart existing llama-server: {restart_exc}"
+            ) from rename_exc
+        raise
+    try:
+        logger.info("Recreating llama-server: %s with model %s", image, env.get("GGUF_FILE", ""))
+        _checked(run_cmd, 120)
+        for command in connect_commands:
+            _checked(command, 30)
+    except Exception as recreate_exc:
+        logger.exception("Replacement llama-server failed; restoring inspected container")
+        _best_effort(["docker", "rm", "-f", container], 30)
+        try:
+            _checked(["docker", "rename", backup, container], 30)
+            _checked(["docker", "start", container], 120)
+        except Exception as rollback_exc:
+            raise RuntimeError(
+                f"llama-server recreation failed and rollback also failed: {rollback_exc}"
+            ) from recreate_exc
+        raise
+
+    cleanup = _best_effort(["docker", "rm", backup], 30)
+    if cleanup is None or cleanup.returncode != 0:
+        logger.warning(
+            "Replacement succeeded but old llama-server cleanup failed: %s",
+            (
+                (cleanup.stderr or cleanup.stdout or "").strip()[-500:]
+                if cleanup is not None
+                else "Docker cleanup command did not complete"
+            ),
+        )
     logger.info("llama-server container created successfully")
 
 
@@ -4771,9 +15465,10 @@ def _write_model_status(path: Path, status: str, model: str, downloaded: int, to
         data["error"] = error
     tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(str(tmp), str(path))
+        with _model_status_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(str(tmp), str(path))
     except OSError as e:
         # Don't crash the activate flow; surface to the journal so operators
         # can diagnose why progress stalled.
@@ -4786,6 +15481,19 @@ def _write_model_status(path: Path, status: str, model: str, downloaded: int, to
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    # Dashboard model discovery can issue bursts larger than HTTPServer's
+    # default backlog of 5; keep action requests from being dropped behind polls.
+    request_queue_size = 128
+
+
+def _create_host_agent_server(env: dict, bind_addr: str, port: int):
+    """Create the agent server after removing any colliding macOS bridge."""
+    _disable_conflicting_macos_bridge(
+        env,
+        bind_addr,
+        _MACOS_HOST_AGENT_BRIDGE_LABEL,
+    )
+    return ThreadedHTTPServer((bind_addr, port), AgentHandler)
 
 
 def _request_server_shutdown(server, signum=None):
@@ -4805,7 +15513,8 @@ def _request_server_shutdown(server, signum=None):
 
 
 def main():
-    global INSTALL_DIR, DATA_DIR, AGENT_API_KEY, GPU_BACKEND, TIER, GPU_COUNT, CORE_SERVICE_IDS
+    global INSTALL_DIR, DATA_DIR, AGENT_API_KEY, GPU_BACKEND, STARTUP_ODS_MODE
+    global TIER, GPU_COUNT, CORE_SERVICE_IDS
     global USER_EXTENSIONS_DIR, EXTENSIONS_DIR, ODS_VERSION
 
     parser = argparse.ArgumentParser(description="ODS Host Agent")
@@ -4841,10 +15550,20 @@ def main():
         logger.error("Neither ODS_AGENT_KEY nor DASHBOARD_API_KEY set in .env")
         sys.exit(1)
     GPU_BACKEND = env.get("GPU_BACKEND", "nvidia")
+    if _switchboard_state is not None:
+        try:
+            _switchboard_state.initialize_if_missing(
+                INSTALL_DIR / "data" / "model-state.json", env
+            )
+        except Exception as exc:
+            logger.warning("switchboard state init skipped: %s", exc)
+        _schedule_initial_switchboard_verification("startup")
+    STARTUP_ODS_MODE = _normalize_ods_mode(env.get("ODS_MODE"))
     TIER = env.get("TIER", "1")
     GPU_COUNT = env.get("GPU_COUNT", "1")
 
     DATA_DIR = Path(env.get("ODS_DATA_DIR", str(INSTALL_DIR / "data")))
+    _repair_remote_provider_secret_permissions()
     USER_EXTENSIONS_DIR = Path(env.get(
         "ODS_USER_EXTENSIONS_DIR",
         str(DATA_DIR / "user-extensions"),
@@ -4868,13 +15587,15 @@ def main():
         atexit.register(lambda: pid_path.unlink(missing_ok=True))
 
     # Determine bind address: explicit env override, or a platform-aware safe
-    # default. Linux prefers the ods-network gateway so dashboard-api
-    # containers can reach the agent without exposing it to the LAN. The bridge
-    # gateway fallback keeps partial/older installs reachable until phase 11 can
-    # restart the service after ods-network exists.
+    # default. Native Linux prefers the ods-network gateway so dashboard-api
+    # containers can reach the agent without exposing it to the LAN. WSL uses
+    # loopback because Docker Desktop forwards host.docker.internal there; its
+    # compose gateway belongs to Docker Desktop and is not locally bindable.
+    # The bridge gateway fallback keeps partial/older native-Linux installs
+    # reachable until phase 11 can restart the service after ods-network exists.
     bind_addr = _resolve_agent_bind_addr(env)
 
-    server = ThreadedHTTPServer((bind_addr, port), AgentHandler)
+    server = _create_host_agent_server(env, bind_addr, port)
     signal.signal(signal.SIGTERM, lambda signum, _frame: _request_server_shutdown(server, signum))
     signal.signal(signal.SIGINT, lambda signum, _frame: _request_server_shutdown(server, signum))
     logger.info("ODS Host Agent v%s listening on %s:%d", VERSION, bind_addr, port)
@@ -4885,7 +15606,13 @@ def main():
             "ODS_AGENT_BIND=<ip> in %s/.env.",
             INSTALL_DIR,
         )
-    logger.info("Install dir: %s | GPU: %s | Tier: %s", INSTALL_DIR, GPU_BACKEND, TIER)
+    logger.info(
+        "Install dir: %s | GPU: %s | Tier: %s | Effective mode: %s",
+        INSTALL_DIR,
+        GPU_BACKEND,
+        TIER,
+        STARTUP_ODS_MODE,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

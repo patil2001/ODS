@@ -22,8 +22,16 @@ from fastapi.responses import StreamingResponse
 
 import hermes_bridge
 import session_signer
-from config import SERVICES
-from helpers import check_service_health
+from config import INSTALL_DIR, SERVICES
+from helpers import check_service_health, get_loaded_model
+from performance_oracle import (
+    find_catalog_model,
+    load_model_catalog,
+    model_app_compatibility,
+    model_compatibility_runtime_context,
+    read_env_file_value,
+    read_env_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +70,60 @@ _TEXT_LIKE_EXTENSIONS = {  # browsers sometimes upload these as application/octe
     ".txt", ".md", ".markdown", ".csv", ".json", ".yaml", ".yml",
     ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".sh",
 }
+_TALK_BLOCKING_COMPATIBILITY_STATUSES = {
+    "blocked",
+    "incompatible",
+    "not_recommended",
+    "not_supported",
+    "unsupported",
+    "unsupported_until_revalidated",
+    "not_agent_viable",
+}
+
+
+async def _active_model_app_compatibility() -> dict[str, Any]:
+    catalog = load_model_catalog(INSTALL_DIR)
+    loaded_model = await get_loaded_model()
+    if loaded_model:
+        model_name = loaded_model
+        gguf = loaded_model
+    else:
+        model_name = read_env_file_value("LLM_MODEL", INSTALL_DIR) or read_env_value("LLM_MODEL", INSTALL_DIR)
+        gguf = read_env_file_value("GGUF_FILE", INSTALL_DIR) or read_env_value("GGUF_FILE", INSTALL_DIR)
+    entry = find_catalog_model(catalog, model_name, gguf)
+    compatibility = model_app_compatibility(
+        entry or {},
+        runtime_context=model_compatibility_runtime_context(INSTALL_DIR),
+    )
+    compatibility["activeModel"] = {
+        "id": entry.get("id") if entry else None,
+        "model": model_name or None,
+        "gguf": gguf or None,
+    }
+    return compatibility
+
+
+def _hermes_talk_block_reason(compatibility: dict[str, Any]) -> str | None:
+    agent_viability = compatibility.get("agentViability") if isinstance(compatibility, dict) else {}
+    agent_status = str((agent_viability or {}).get("status") or "unknown").strip().lower()
+    if agent_status in _TALK_BLOCKING_COMPATIBILITY_STATUSES:
+        reason = str((agent_viability or {}).get("reason") or "").strip()
+        return reason or "The active model is not currently viable for ODS agent workflows."
+
+    hermes_talk = compatibility.get("hermesTalk") if isinstance(compatibility, dict) else {}
+    status = str((hermes_talk or {}).get("status") or "unknown").strip().lower()
+    if status not in _TALK_BLOCKING_COMPATIBILITY_STATUSES:
+        return None
+    reason = str((hermes_talk or {}).get("reason") or "").strip()
+    return reason or "The active model is not currently compatible with ODS Talk."
+
+
+async def _require_hermes_talk_compatible() -> dict[str, Any]:
+    compatibility = await _active_model_app_compatibility()
+    reason = _hermes_talk_block_reason(compatibility)
+    if reason:
+        raise HTTPException(status_code=409, detail=reason)
+    return compatibility
 
 
 def _vision_model_name() -> str:
@@ -139,6 +201,8 @@ async def _stream_vision_chat(image_bytes: bytes, content_type: str, prompt_text
     yield _sse_event("session", {"session_id": "vision-oneshot"})
 
     accumulated: list[str] = []
+    completed = False
+    warning = None
     timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     key = _vision_backend_key()
@@ -163,18 +227,37 @@ async def _stream_vision_chat(image_bytes: bytes, content_type: str, prompt_text
                         continue
                     payload_str = raw[5:].strip()
                     if payload_str == "[DONE]":
+                        completed = True
                         break
                     try:
                         chunk = json.loads(payload_str)
                     except json.JSONDecodeError:
                         continue
+                    if isinstance(chunk, dict) and chunk.get("error") is not None:
+                        yield _sse_event("error", {"status_code": 502, "detail": "The vision model returned an error before completing."})
+                        yield _sse_event("done", {})
+                        return
                     delta = chunk.get("choices", [{}])[0].get("delta", {})
                     text = delta.get("content")
                     if isinstance(text, str) and text:
                         accumulated.append(text)
                         yield _sse_event("delta", {"text": text})
+                    finish_reason = chunk.get("choices", [{}])[0].get("finish_reason")
+                    if finish_reason in ("stop", "length"):
+                        completed = True
+                        if finish_reason == "length":
+                            warning = "The vision answer reached its token limit and may be incomplete."
+                    elif finish_reason is not None:
+                        yield _sse_event("error", {"status_code": 502, "detail": "The vision model stopped without a completed text answer."})
+                        yield _sse_event("done", {})
+                        return
     except (httpx.ReadTimeout, httpx.ConnectError, httpx.HTTPError) as exc:
         yield _sse_event("error", {"status_code": 502, "detail": f"Vision model unavailable: {exc}"})
+        yield _sse_event("done", {})
+        return
+
+    if not completed:
+        yield _sse_event("error", {"status_code": 502, "detail": "The vision response ended before completing. Please try again."})
         yield _sse_event("done", {})
         return
 
@@ -183,7 +266,7 @@ async def _stream_vision_chat(image_bytes: bytes, content_type: str, prompt_text
         "session_id": "vision-oneshot",
         "text": final_text,
         "status": "ok",
-        "warning": None,
+        "warning": warning,
     })
     yield _sse_event("done", {})
 
@@ -498,32 +581,38 @@ async def _stream_hermes_sse(session_key: str, text: str, request: Request):
 @router.get("/api/talk/status")
 async def talk_status(request: Request) -> dict[str, Any]:
     _session_key, expires_at = _require_session(request)
-    hermes, whisper, tts = await asyncio.gather(
+    hermes, whisper, tts, model_compatibility = await asyncio.gather(
         _service_state("hermes"),
         _service_state("whisper"),
         _service_state("tts"),
+        _active_model_app_compatibility(),
     )
+    talk_block_reason = _hermes_talk_block_reason(model_compatibility)
+    text_chat_ready = hermes.get("status") == "healthy" and not talk_block_reason
     voice_ready = whisper.get("status") == "healthy" and tts.get("status") == "healthy"
     return {
         "ok": True,
         "session": {"expires_at": expires_at},
+        "modelCompatibility": model_compatibility,
         "services": {
             "hermes": hermes,
             "whisper": whisper,
             "tts": tts,
         },
         "capabilities": {
-            "text_chat": hermes.get("status") == "healthy",
+            "text_chat": text_chat_ready,
             "tts": tts.get("status") == "healthy",
             "audio_message": voice_ready,
             "live_mic_requires_secure_context": True,
         },
+        "reason": talk_block_reason,
     }
 
 
 @router.post("/api/talk/session")
 async def talk_session(request: Request) -> dict[str, Any]:
     session_key, expires_at = _require_session(request)
+    await _require_hermes_talk_compatible()
     try:
         session_id = await hermes_bridge.ensure_session(session_key)
     except hermes_bridge.HermesUnavailable as exc:
@@ -555,6 +644,7 @@ async def talk_message(payload: dict[str, Any], request: Request) -> dict[str, A
     visible feedback, which strands the UI on a "thinking" spinner.
     """
     session_key, _expires_at = _require_session(request)
+    await _require_hermes_talk_compatible()
     text = _extract_message_text(payload)
     return await _send_to_hermes(session_key, text)
 
@@ -577,6 +667,7 @@ async def talk_message_stream(payload: dict[str, Any], request: Request) -> Stre
     than batching them.
     """
     session_key, _expires_at = _require_session(request)
+    await _require_hermes_talk_compatible()
     text = _extract_message_text(payload)
     headers = {
         "Cache-Control": "no-cache",
@@ -672,6 +763,7 @@ async def talk_attachment(
         )
 
     # text-like
+    await _require_hermes_talk_compatible()
     data = await file.read(MAX_DOC_BYTES + 1)
     if len(data) > MAX_DOC_BYTES:
         raise HTTPException(status_code=413, detail=f"File is too large (max {MAX_DOC_BYTES // (1024 * 1024)} MB).")
@@ -702,6 +794,7 @@ async def talk_attachment(
 @router.post("/api/talk/audio-message")
 async def talk_audio_message(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
     session_key, _expires_at = _require_session(request)
+    await _require_hermes_talk_compatible()
     data = await file.read(MAX_AUDIO_BYTES + 1)
     if len(data) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail="Audio message is too large.")

@@ -161,23 +161,25 @@ if command -v jq >/dev/null 2>&1; then
 }
 EOF
 
-    # Create mock validator script
-    cat > "$SCRIPT_DIR/scripts/validate-env.sh" <<'EOF'
+    # Create the mock validator in the temp dir and point migrate-config.sh at
+    # it via MIGRATE_VALIDATOR. Writing to the real scripts/validate-env.sh (a
+    # tracked file) and rm-ing it afterward would delete it from the working
+    # tree — which is exactly what this suite used to do.
+    mock_validator="$TEMP_DIR/mock-validate-env.sh"
+    cat > "$mock_validator" <<'EOF'
 #!/bin/bash
 echo "Mock validation passed"
 exit 0
 EOF
-    chmod +x "$SCRIPT_DIR/scripts/validate-env.sh"
+    chmod +x "$mock_validator"
 
     validate_exit=0
-    validate_output=$(bash "$MIGRATE_CONFIG_SCRIPT" validate 2>&1) || validate_exit=$?
+    validate_output=$(MIGRATE_VALIDATOR="$mock_validator" bash "$MIGRATE_CONFIG_SCRIPT" validate 2>&1) || validate_exit=$?
     if [[ $validate_exit -eq 0 ]]; then
         pass "Behavioral test: validate command works"
     else
         skip "Behavioral test: validate command (validator not available)"
     fi
-
-    rm -f "$SCRIPT_DIR/scripts/validate-env.sh"
 else
     skip "Behavioral test: validate command (jq not available)"
 fi
@@ -206,6 +208,85 @@ if grep -q "_exit=0" "$MIGRATE_CONFIG_SCRIPT" && grep -q "|| .*_exit=\$?" "$MIGR
     pass "CLAUDE.md compliance: uses inline exit code capture pattern"
 else
     fail "CLAUDE.md compliance: missing inline exit code capture pattern"
+fi
+
+# ============================================================================
+# Test 11: check reports a pending migration when current > last migrated
+# Guards against two regressions: (a) a bare `compare_versions` call aborting
+# under `set -e` before $? is read, and (b) the inverted comparison that treated
+# only a *downgrade* as "migration needed" so ordinary upgrades were missed.
+# ============================================================================
+echo "2.4.1" > "$INSTALL_DIR/.version"
+mkdir -p "$DATA_DIR"
+echo "0.2.0" > "$DATA_DIR/.migration-state"
+check_exit=0
+check_output=$(bash "$MIGRATE_CONFIG_SCRIPT" check 2>&1) || check_exit=$?
+if [[ $check_exit -eq 2 ]] && echo "$check_output" | grep -q "Migration needed"; then
+    pass "Behavioral test: check reports pending migration (current > last migrated)"
+else
+    fail "Behavioral test: check missed pending migration (exit $check_exit): $check_output"
+fi
+
+# Test 12: with last-migrated equal to current, no migration is reported.
+echo "2.4.1" > "$DATA_DIR/.migration-state"
+check_exit=0
+check_output=$(bash "$MIGRATE_CONFIG_SCRIPT" check 2>&1) || check_exit=$?
+if [[ $check_exit -eq 0 ]] && echo "$check_output" | grep -q "No migration needed"; then
+    pass "Behavioral test: check reports up-to-date when versions match"
+else
+    fail "Behavioral test: check misreported up-to-date state (exit $check_exit): $check_output"
+fi
+
+# ============================================================================
+# Test 13: backup captures DATA_DIR content (#2924)
+#
+# BACKUP_DIR lives inside DATA_DIR, so a wholesale `cp -r "$DATA_DIR"` asks cp
+# to copy a directory into itself; the failure used to be swallowed and the
+# backup shipped with an empty data/.
+# ============================================================================
+mkdir -p "$DATA_DIR/models"
+echo "user-payload" > "$DATA_DIR/models/marker.txt"
+
+backup13_exit=0
+backup13_output=$(bash "$MIGRATE_CONFIG_SCRIPT" backup 2>&1) || backup13_exit=$?
+if [[ $backup13_exit -ne 0 ]]; then
+    fail "Behavioral test: backup exited $backup13_exit: $backup13_output"
+else
+    latest_backup=$(ls -1d "$DATA_DIR"/backups/config-* | tail -1)
+    if [[ -f "$latest_backup/data/models/marker.txt" ]]; then
+        pass "Behavioral test: backup captures DATA_DIR content"
+    else
+        fail "Behavioral test: backup data/ is missing DATA_DIR content ($latest_backup)"
+    fi
+fi
+
+# The backups tree must not be copied into the backup it is creating.
+if [[ -e "$latest_backup/data/backups" ]]; then
+    fail "Behavioral test: backup recursed into its own backups directory"
+else
+    pass "Behavioral test: backup skips the backups directory"
+fi
+
+# Two backups created within the same second must remain separate snapshots.
+FAKE_BIN="$TEMP_DIR/fake-bin"
+mkdir -p "$FAKE_BIN"
+cat > "$FAKE_BIN/date" <<'SH'
+#!/bin/bash
+if [[ "${1:-}" == "+%Y%m%d-%H%M%S" ]]; then
+    printf '%s\n' '20300101-010203'
+else
+    /bin/date "$@"
+fi
+SH
+chmod +x "$FAKE_BIN/date"
+
+backup_first=$(PATH="$FAKE_BIN:$PATH" bash "$MIGRATE_CONFIG_SCRIPT" backup | tail -n 1)
+backup_second=$(PATH="$FAKE_BIN:$PATH" bash "$MIGRATE_CONFIG_SCRIPT" backup | tail -n 1)
+if [[ "$backup_first" != "$backup_second" \
+    && -d "$backup_first" && -d "$backup_second" ]]; then
+    pass "Behavioral test: same-second backups use unique directories"
+else
+    fail "Behavioral test: same-second backups collided at $backup_first"
 fi
 
 # ============================================================================

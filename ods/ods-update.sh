@@ -71,18 +71,33 @@ env_file_value() {
     ' "${INSTALL_DIR}/.env" 2>/dev/null || true
 }
 
+COMPOSE_PARSED_ARGS=()
+
+compose_flags_parse() {
+    local flags="$1" parsed="" token
+    COMPOSE_PARSED_ARGS=()
+    [[ -n "$flags" ]] || return 0
+    # xargs tokenizes shell-style quotes without evaluating substitutions or
+    # commands. One token per output line preserves whitespace inside a path;
+    # compose filenames containing newlines are intentionally unsupported.
+    parsed="$(printf '%s\n' "$flags" | xargs -n 1 printf '%s\n')" || return 1
+    while IFS= read -r token; do
+        [[ -n "$token" ]] && COMPOSE_PARSED_ARGS+=("$token")
+    done <<< "$parsed"
+}
+
 compose_flags_files_exist() {
-    local flags="$1"
-    local prev="" tok
-    for tok in $flags; do
-        if [[ "$prev" == "-f" ]]; then
-            if [[ "$tok" = /* ]]; then
-                [[ -f "$tok" ]] || return 1
-            else
-                [[ -f "${INSTALL_DIR}/${tok}" ]] || return 1
-            fi
+    local flags="$1" index path
+    compose_flags_parse "$flags" || return 1
+    for ((index = 0; index < ${#COMPOSE_PARSED_ARGS[@]}; index++)); do
+        [[ "${COMPOSE_PARSED_ARGS[$index]}" == "-f" ]] || continue
+        ((index + 1 < ${#COMPOSE_PARSED_ARGS[@]})) || return 1
+        path="${COMPOSE_PARSED_ARGS[$((index + 1))]}"
+        if [[ "$path" = /* ]]; then
+            [[ -f "$path" ]] || return 1
+        else
+            [[ -f "${INSTALL_DIR}/${path}" ]] || return 1
         fi
-        prev="$tok"
     done
     return 0
 }
@@ -90,9 +105,9 @@ compose_flags_files_exist() {
 resolve_compose_flags() {
     local cached=""
     if [[ -f "${INSTALL_DIR}/.compose-flags" ]]; then
-        cached="$(tr '\n' ' ' < "${INSTALL_DIR}/.compose-flags" | xargs 2>/dev/null || true)"
+        cached="$(< "${INSTALL_DIR}/.compose-flags")"
         if [[ -n "$cached" ]] && compose_flags_files_exist "$cached"; then
-            echo "$cached"
+            printf '%s\n' "$cached"
             return 0
         fi
         log_warn "Cached compose flags are missing or stale; trying dynamic compose resolution." >&2
@@ -258,6 +273,13 @@ snapshot_pre_update() {
         files_saved=$(( files_saved + 1 ))
     done
 
+    # Cached compose flags — records which overlays were active, so rollback
+    # can bring the restored stack up with the same file selection
+    if [[ -f "${INSTALL_DIR}/.compose-flags" ]]; then
+        cp "${INSTALL_DIR}/.compose-flags" "${snap_dir}/"
+        files_saved=$(( files_saved + 1 ))
+    fi
+
     # Per-extension config directories
     for ext_dir in litellm n8n openclaw searxng; do
         local src="${INSTALL_DIR}/config/${ext_dir}"
@@ -358,7 +380,7 @@ wait_for_healthy() {
     local attempt=0
     local delay=10
     local health_log
-    health_log=$(mktemp /tmp/ods-health-XXXXXX.log)
+    health_log=$(mktemp "${TMPDIR:-/tmp}/ods-health-XXXXXX.log")
 
     log_info "Waiting for services (timeout: ${HEALTH_TIMEOUT}s)..."
 
@@ -492,7 +514,10 @@ cmd_check() {
     else
         version_data='{}'
     fi
-    echo "$version_data" | jq --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.last_check = $ts' > "$VERSION_FILE"
+    local tmp_version_file
+    tmp_version_file=$(mktemp "${VERSION_FILE}.tmp.XXXXXX")
+    echo "$version_data" | jq --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.last_check = $ts' > "$tmp_version_file"
+    mv -f "$tmp_version_file" "$VERSION_FILE"
 }
 
 #==============================================================================
@@ -570,20 +595,23 @@ cmd_backup() {
     mkdir -p "$backup_path"
     
     # Backup compose files
+    # NB: x=$((x + 1)) not ((x++)) — the post-increment form evaluates to 0
+    # on the first increment, which set -e treats as failure and aborts the
+    # backup after copying a single file.
     local files_backed_up=0
     for pattern in "docker-compose*.yml" "docker-compose*.yaml" ".env" ".env.*"; do
         for file in "${INSTALL_DIR}"/${pattern}; do
             if [[ -f "$file" ]]; then
                 cp "$file" "$backup_path/"
-                ((files_backed_up++))
+                files_backed_up=$((files_backed_up + 1))
             fi
         done
     done
-    
+
     # Backup version file
     if [[ -f "$VERSION_FILE" ]]; then
         cp "$VERSION_FILE" "$backup_path/.version"
-        ((files_backed_up++))
+        files_backed_up=$((files_backed_up + 1))
     fi
     
     # Generate metadata (use jq for safe JSON construction)
@@ -599,12 +627,16 @@ cmd_backup() {
     log_ok "Backup created: ${backup_path}"
     log_info "Files backed up: ${files_backed_up}"
     
-    # Cleanup old backups
-    local backup_dirs
-    backup_dirs=$(find "$BACKUP_DIR" -maxdepth 1 -type d -name "backup-*" | sort -r)
-    local count=0
-    for dir in $backup_dirs; do
-        ((count++))
+    # Bash's sorted glob preserves whole paths, including spaces/newlines,
+    # without requiring GNU sort -z on macOS. Never follow backup symlinks.
+    local backup_dirs=() dir index count=0
+    for dir in "$BACKUP_DIR"/backup-*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        backup_dirs+=("$dir")
+    done
+    for ((index=${#backup_dirs[@]}-1; index>=0; index--)); do
+        dir="${backup_dirs[$index]}"
+        count=$((count + 1))
         if ((count > MAX_BACKUPS)); then
             log_info "Removing old backup: $(basename "$dir")"
             rm -rf "$dir"
@@ -699,12 +731,15 @@ cmd_update() {
     new_version=$(git describe --tags 2>/dev/null || git rev-parse --short HEAD)
     local version_data='{}'
     [[ -f "$VERSION_FILE" ]] && version_data=$(cat "$VERSION_FILE")
+    local tmp_version_file
+    tmp_version_file=$(mktemp "${VERSION_FILE}.tmp.XXXXXX")
     echo "$version_data" | jq \
         --arg v    "$new_version" \
         --arg ts   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg snap "$snap_dir" \
         '.version = $v | .last_update = $ts | .last_rollback_point = $snap' \
-        > "$VERSION_FILE"
+        > "$tmp_version_file"
+    mv -f "$tmp_version_file" "$VERSION_FILE"
 
     log_ok "Update complete! Version: ${new_version}"
     log_info "Rollback point retained at: ${snap_dir}"
@@ -765,12 +800,30 @@ cmd_rollback() {
         log_info "Snapshot time    : ${btime}"
     fi
 
-    # Stop services
+    local compose_flags=""
+    local -a compose_args=()
+    compose_flags=$(resolve_compose_flags 2>/dev/null || true)
+    if [[ -n "$compose_flags" ]]; then
+        compose_flags_parse "$compose_flags" || {
+            log_error "Resolved compose flags are malformed."
+            return 1
+        }
+        compose_args=("${COMPOSE_PARSED_ARGS[@]}")
+    fi
+
+    # Stop services using the currently active compose stack.
     log_info "Stopping services..."
     cd "$INSTALL_DIR"
-    if ! docker compose down; then
-        log_warn "docker compose v2 down failed, trying v1..."
-        docker-compose down
+    if [[ ${#compose_args[@]} -gt 0 ]]; then
+        if ! docker compose "${compose_args[@]}" down; then
+            log_warn "docker compose v2 down failed, trying v1..."
+            docker-compose "${compose_args[@]}" down
+        fi
+    else
+        if ! docker compose down; then
+            log_warn "docker compose v2 down failed, trying v1..."
+            docker-compose down
+        fi
     fi
 
     # Restore — use _restore_snapshot for pre-update snapshots (they include
@@ -793,11 +846,38 @@ cmd_rollback() {
         shopt -u dotglob
     fi
 
-    # Restart services
+    # The restored .env and compose files may select a different backend or
+    # overlay than the stack that was just stopped.  If the snapshot predates
+    # .compose-flags, drop the stale cache so resolution falls back to the
+    # restored .env.
+    if [[ ! -f "${backup_path}/.compose-flags" && -f "${INSTALL_DIR}/.compose-flags" ]]; then
+        log_info "Snapshot has no .compose-flags; clearing stale cached stack."
+        rm -f "${INSTALL_DIR}/.compose-flags"
+    fi
+
+    # Restart services using the restored compose stack
     log_info "Restarting services..."
-    if ! docker compose up -d; then
-        log_warn "docker compose v2 up failed, trying v1..."
-        docker-compose up -d
+    local restored_compose_flags=""
+    local -a restored_compose_args=()
+    restored_compose_flags=$(resolve_compose_flags 2>/dev/null || true)
+    if [[ -n "$restored_compose_flags" ]]; then
+        compose_flags_parse "$restored_compose_flags" || {
+            log_error "Restored compose flags are malformed."
+            return 1
+        }
+        restored_compose_args=("${COMPOSE_PARSED_ARGS[@]}")
+    fi
+
+    if [[ ${#restored_compose_args[@]} -gt 0 ]]; then
+        if ! docker compose "${restored_compose_args[@]}" up -d; then
+            log_warn "docker compose v2 up failed, trying v1..."
+            docker-compose "${restored_compose_args[@]}" up -d
+        fi
+    else
+        if ! docker compose up -d; then
+            log_warn "docker compose v2 up failed, trying v1..."
+            docker-compose up -d
+        fi
     fi
 
     # Verify health using the same timeout-aware poller as cmd_update
@@ -873,7 +953,11 @@ cmd_health() {
     local -a compose_args=()
     compose_flags=$(resolve_compose_flags 2>/dev/null || true)
     if [[ -n "$compose_flags" ]]; then
-        read -ra compose_args <<< "$compose_flags"
+        compose_flags_parse "$compose_flags" || {
+            log_error "Resolved compose flags are malformed."
+            return 1
+        }
+        compose_args=("${COMPOSE_PARSED_ARGS[@]}")
     fi
     
     local services
@@ -906,9 +990,9 @@ cmd_health() {
     local dashboard_api_port="${DASHBOARD_API_PORT:-}"
     [[ -n "$dashboard_api_port" ]] || dashboard_api_port="$(env_file_value DASHBOARD_API_PORT)"
     dashboard_api_port="${dashboard_api_port:-3002}"
-    if curl -sf "http://127.0.0.1:${dashboard_api_port}/health" &>/dev/null; then
+    if curl -sf --max-time 15 "http://127.0.0.1:${dashboard_api_port}/health" &>/dev/null; then
         log_ok "Dashboard API: healthy"
-    elif curl -sf "http://127.0.0.1:${dashboard_api_port}/api/status" &>/dev/null; then
+    elif curl -sf --max-time 15 "http://127.0.0.1:${dashboard_api_port}/api/status" &>/dev/null; then
         log_ok "Dashboard API: responding"
     else
         log_warn "Dashboard API: not responding on port ${dashboard_api_port}"
@@ -919,7 +1003,7 @@ cmd_health() {
     [[ -n "$llama_server_port" ]] || llama_server_port="$(env_file_value OLLAMA_PORT)"
     [[ -n "$llama_server_port" ]] || llama_server_port="$(env_file_value LLAMA_SERVER_PORT)"
     llama_server_port="${llama_server_port:-8080}"
-    if curl -sf "http://127.0.0.1:${llama_server_port}/v1/models" &>/dev/null; then
+    if curl -sf --max-time 15 "http://127.0.0.1:${llama_server_port}/v1/models" &>/dev/null; then
         log_ok "llama-server: healthy"
     else
         log_warn "llama-server: not responding on port ${llama_server_port}"

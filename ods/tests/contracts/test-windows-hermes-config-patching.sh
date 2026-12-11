@@ -95,6 +95,22 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 6b. Switchboard mode exposes stable model aliases through LiteLLM. Windows
+#     Hermes must not keep requesting raw GGUF/Lemonade model IDs when the
+#     gateway only advertises ods/current/default/local.
+# ---------------------------------------------------------------------------
+if grep -q 'ODS_MODEL_SWITCHBOARD' "$PHASE" \
+   && grep -q 'ODS_MODEL_SWITCHBOARD' "$MONO" \
+   && grep -q '\$_hermesModel = "ods/current"' "$PHASE" \
+   && grep -q '\$ModelId = "ods/current"' "$MONO" \
+   && grep -q '\$_switchboardMode -eq "enabled"' "$PHASE" \
+   && grep -q '\$switchboardEnabled' "$MONO"; then
+    pass "Windows Hermes config patching uses the stable switchboard alias"
+else
+    fail "Windows Hermes config patching must use ods/current when switchboard mode is enabled"
+fi
+
+# ---------------------------------------------------------------------------
 # 7. Windows local inference needs a longer Hermes provider timeout than the
 #    shared template default. The helper must expose a timeout parameter and
 #    both installer paths must pass the Windows-local value.
@@ -139,6 +155,27 @@ if grep -q '\$global:LASTEXITCODE = 0' "$MONO" \
     pass "Delegated Windows installer clears native exit code on success"
 else
     fail "install-windows.ps1 must clear LASTEXITCODE and exit 0 on the success path"
+fi
+
+# ---------------------------------------------------------------------------
+# Values interpolated into a .NET -replace *replacement* must have '$' doubled.
+# '$&' otherwise splices the whole matched line into the value and '$$'
+# collapses to '$' (#2928).
+# ---------------------------------------------------------------------------
+if grep -q "\$modelReplacement = \$Model.Replace('\$', '\$\$')" "$PHASE" \
+   && grep -q "\$baseUrlReplacement = \$BaseUrl.Replace('\$', '\$\$')" "$PHASE" \
+   && grep -q 'default: `"\$modelReplacement`""' "$PHASE" \
+   && grep -q 'base_url: `"\$baseUrlReplacement`""' "$PHASE"; then
+    pass "Hermes config patching escapes '\$' before regex replacement"
+else
+    fail "Update-HermesConfigFile must double '\$' in model/base_url before -replace"
+fi
+
+if grep -q "\$ggufReplacement = \"\$(\$tierConfig.GgufFile)\".Replace('\$', '\$\$')" "$MONO" \
+   && grep -q "\$llmModelReplacement = \"\$(\$tierConfig.LlmModel)\".Replace('\$', '\$\$')" "$MONO"; then
+    pass "Bootstrap .env patching escapes '\$' before regex replacement"
+else
+    fail "install-windows.ps1 must double '\$' in GGUF_FILE/LLM_MODEL before -replace"
 fi
 
 echo "------------------------------------------------------------"

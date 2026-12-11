@@ -20,6 +20,36 @@ log_ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
+SUDO_CREDENTIAL_READY=false
+
+prepare_sudo_credential() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        return 0
+    fi
+    if $SUDO_CREDENTIAL_READY; then
+        return 0
+    fi
+    if ! command -v sudo >/dev/null 2>&1; then
+        return 1
+    fi
+
+    log_info "Administrator privileges are required for system-owned ODS files."
+    # Keep the credential prompt attached directly to the terminal. Wrapping an
+    # interactive sudo invocation in `timeout` can prevent sudo from managing
+    # terminal echo correctly on some systems.
+    sudo -v
+    SUDO_CREDENTIAL_READY=true
+}
+
+run_sudo() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        "$@"
+        return
+    fi
+    prepare_sudo_credential || return 1
+    sudo -n -- "$@"
+}
+
 resolve_compose_flags() {
     local flags=""
 
@@ -72,7 +102,9 @@ Options:
 This will remove:
     - Docker containers, images, and volumes for ODS
     - Installation directory ($INSTALL_DIR)
+    - ODS-managed Pixel host services and private configuration
     - Systemd user services (opencode-web, openclaw timers)
+    - macOS LaunchAgents (com.ods.host-agent, com.ods.opencode-web, legacy agents)
     - CLI symlinks (/usr/local/bin/ods, ~/.local/bin/ods, legacy /usr/local/bin/ods-cli)
     - Backup directory (~/.ods)
 
@@ -116,12 +148,31 @@ fi
 
 if [[ "$FORCE" != "true" ]]; then
     echo -e "${YELLOW}This will permanently remove ODS and its components.${NC}"
-    read -rp "Are you sure? Type 'yes' to confirm: " confirm
+    read -rp "Are you sure? Type 'yes' to confirm: " confirm || confirm=""
     if [[ "$confirm" != "yes" ]]; then
         log_info "Uninstall cancelled."
         exit 0
     fi
     echo ""
+fi
+
+# Validate and remove Pixel before any broader uninstall mutation. The helper
+# is marker-bound to this exact install and fails closed on ambient or drifted
+# Pixel state.
+if [[ "$(uname -s)" == "Linux" ]]; then
+    _ods_pixel_marker="$HOME/.config/ods/pixel-managed.json"
+    if [[ -f "$SCRIPT_DIR/lib/pixel-uninstall.sh" ]]; then
+        # shellcheck source=lib/pixel-uninstall.sh
+        . "$SCRIPT_DIR/lib/pixel-uninstall.sh"
+        if ! ods_pixel_uninstall_managed "$INSTALL_DIR" "$HOME"; then
+            log_error "Pixel cleanup failed before ODS uninstall mutation"
+            exit 1
+        fi
+    elif [[ -e "$_ods_pixel_marker" || -L "$_ods_pixel_marker" ]]; then
+        log_error "ODS-managed Pixel marker exists but its uninstall helper is missing"
+        exit 1
+    fi
+    unset _ods_pixel_marker
 fi
 
 # 1. Stop and remove Docker containers
@@ -146,8 +197,10 @@ if command -v docker &>/dev/null; then
         log_warn "No compose files resolved; falling back to container/volume discovery"
     fi
 
-    # Remove any remaining ods-* containers
-    ods_containers=$(docker ps -a --filter "name=ods-" --format "{{.Names}}" 2>/dev/null || true)
+    # Remove any remaining ods-* containers.
+    # Docker's name filter matches anywhere in the name, so filter on the
+    # printed names instead: only this project's ods-<service> containers.
+    ods_containers=$(docker ps -a --format "{{.Names}}" 2>/dev/null | grep -E '^ods-' || true)
     if [[ -n "$ods_containers" ]]; then
         log_info "Removing ODS containers..."
         echo "$ods_containers" | xargs docker rm -f 2>/dev/null || true
@@ -157,7 +210,12 @@ if command -v docker &>/dev/null; then
     if [[ "$KEEP_DATA" == "true" ]]; then
         log_info "Keeping Docker volumes (--keep-data)"
     else
-        ods_volumes=$(docker volume ls --filter "name=ods" --format "{{.Name}}" 2>/dev/null || true)
+        # Compose names project volumes ods_<volume> (docker-compose.base.yml
+        # declares `name: ods`); older installs also produced ods-<volume>.
+        # An unanchored "ods" filter would additionally select unrelated
+        # volumes that merely contain it (pods, methods, ...) and this branch
+        # removes what it finds, so anchor on the project prefix.
+        ods_volumes=$(docker volume ls --format "{{.Name}}" 2>/dev/null | grep -E '^ods[_-]' || true)
         if [[ -n "$ods_volumes" ]]; then
             log_info "Removing Docker volumes..."
             echo "$ods_volumes" | xargs docker volume rm 2>/dev/null || true
@@ -169,7 +227,7 @@ else
     log_warn "Docker not found — skipping container cleanup"
 fi
 
-# 2. Stop and remove systemd user services
+# 2. Stop and remove host service definitions
 log_info "Removing systemd user services..."
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 for unit in opencode-web.service openclaw-session-cleanup.timer \
@@ -183,6 +241,46 @@ for unit in opencode-web.service openclaw-session-cleanup.timer \
     fi
 done
 systemctl --user daemon-reload 2>/dev/null || true
+
+# 2a. Remove macOS LaunchAgents (#1882). install-macos.sh creates
+# com.ods.host-agent and com.ods.opencode-web as RunAtLoad+KeepAlive agents;
+# without bootout they respawn forever against the deleted install directory.
+# The legacy labels match the installer's own stale-agent cleanup. This runs
+# BEFORE orphan reaping so KeepAlive cannot resurrect what we kill below.
+# Missing labels/plists are tolerated; failed cleanup only warns.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    log_info "Removing macOS LaunchAgents..."
+    _ods_uid="$(id -u)"
+    _ods_agents_cleaned=true
+    for _ods_agent_label in com.ods.llm-bridge com.ods.host-agent-bridge \
+                            com.ods.host-agent com.ods.opencode-web \
+                            com.ods.llama-server com.ods.full-model-download; do
+        _ods_agent_plist="$HOME/Library/LaunchAgents/${_ods_agent_label}.plist"
+        if launchctl print "gui/${_ods_uid}/${_ods_agent_label}" >/dev/null 2>&1; then
+            if launchctl bootout "gui/${_ods_uid}/${_ods_agent_label}" 2>/dev/null; then
+                log_info "  Booted out ${_ods_agent_label}"
+            else
+                _ods_agents_cleaned=false
+                log_warn "Could not boot out LaunchAgent ${_ods_agent_label}"
+            fi
+        fi
+        if [[ -f "$_ods_agent_plist" ]]; then
+            rm -f "$_ods_agent_plist" 2>/dev/null || true
+            if [[ -f "$_ods_agent_plist" ]]; then
+                _ods_agents_cleaned=false
+                log_warn "Could not remove $_ods_agent_plist"
+            else
+                log_info "  Removed ${_ods_agent_plist##*/}"
+            fi
+        fi
+    done
+    if $_ods_agents_cleaned; then
+        log_ok "macOS LaunchAgents removed"
+    else
+        log_warn "macOS LaunchAgent cleanup incomplete"
+    fi
+    unset _ods_agent_label _ods_agent_plist _ods_uid _ods_agents_cleaned
+fi
 
 # Reap orphan host-managed processes that survive `systemctl --user stop`.
 # These were observed in the fleet test surviving multiple uninstall/reinstall
@@ -218,6 +316,9 @@ if command -v pgrep >/dev/null 2>&1; then
     while IFS= read -r _pid; do
         [[ -n "$_pid" ]] && _ods_uninstall_orphan_pids+=("$_pid")
     done < <(pgrep -f "$INSTALL_DIR/bin/llama-server" 2>/dev/null || true)
+    while IFS= read -r _pid; do
+        [[ -n "$_pid" ]] && _ods_uninstall_orphan_pids+=("$_pid")
+    done < <(pgrep -f "$INSTALL_DIR/bin/ods-macos-llm-bridge.py" 2>/dev/null || true)
 fi
 if (( ${#_ods_uninstall_orphan_pids[@]} > 0 )); then
     log_info "  Sending SIGTERM to ${#_ods_uninstall_orphan_pids[@]} orphan PID(s): ${_ods_uninstall_orphan_pids[*]}"
@@ -235,14 +336,18 @@ unset _ods_uninstall_orphan_pids _pid
 # Remove system-mode ods-host-agent unit (migrated from --user mode).
 # Idempotent — no-op if the unit was never installed (e.g. older user-mode installs).
 if systemctl is-enabled ods-host-agent.service >/dev/null 2>&1; then
-    if ! timeout 20s sudo systemctl disable --now ods-host-agent.service 2>/dev/null; then
+    if ! prepare_sudo_credential; then
+        log_warn "sudo is unavailable; ods-host-agent.service was not removed"
+    elif ! timeout 20s sudo -n -- systemctl disable --now ods-host-agent.service 2>/dev/null; then
         log_warn "ods-host-agent did not stop cleanly; forcing service shutdown"
-        sudo systemctl kill -s SIGKILL ods-host-agent.service 2>/dev/null || true
-        timeout 10s sudo systemctl disable ods-host-agent.service 2>/dev/null || true
+        run_sudo systemctl kill -s SIGKILL ods-host-agent.service 2>/dev/null || true
+        timeout 10s sudo -n -- systemctl disable ods-host-agent.service 2>/dev/null || true
     fi
 fi
-sudo rm -f /etc/systemd/system/ods-host-agent.service 2>/dev/null || true
-sudo systemctl daemon-reload 2>/dev/null || true
+if [[ -e /etc/systemd/system/ods-host-agent.service ]]; then
+    run_sudo rm -f /etc/systemd/system/ods-host-agent.service 2>/dev/null || true
+    run_sudo systemctl daemon-reload 2>/dev/null || true
+fi
 log_ok "Systemd services removed"
 
 # 3. Remove CLI symlinks
@@ -252,7 +357,7 @@ for _ods_cli_link in "/usr/local/bin/ods" "$HOME/.local/bin/ods" "/usr/local/bin
         log_info "Removing CLI symlink: $_ods_cli_link"
         case "$_ods_cli_link" in
             /usr/local/bin/*)
-                sudo rm -f "$_ods_cli_link" 2>/dev/null || rm -f "$_ods_cli_link" 2>/dev/null || true
+                run_sudo rm -f "$_ods_cli_link" 2>/dev/null || rm -f "$_ods_cli_link" 2>/dev/null || true
                 ;;
             *)
                 rm -f "$_ods_cli_link" 2>/dev/null || true
@@ -301,7 +406,7 @@ else
     # blessed for this codebase. If sudo is unavailable, fall back to a
     # best-effort rm and let the operator see the failures explicitly.
     if command -v sudo >/dev/null 2>&1; then
-        sudo chown -R "$(id -u):$(id -g)" "$INSTALL_DIR" 2>/dev/null || \
+        run_sudo chown -R "$(id -u):$(id -g)" "$INSTALL_DIR" 2>/dev/null || \
             log_warn "Could not chown $INSTALL_DIR (container-UID files may remain)"
     else
         log_warn "sudo not available; attempting non-privileged removal of $INSTALL_DIR"

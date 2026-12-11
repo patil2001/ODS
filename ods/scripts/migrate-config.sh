@@ -99,22 +99,44 @@ compare_versions() {
 cmd_backup() {
     log_info "Backing up current configuration..."
     
-    local backup_name backup_path
+    local backup_name backup_path backup_suffix mkdir_error
     backup_name="config-$(date +%Y%m%d-%H%M%S)"
     backup_path="${BACKUP_DIR}/${backup_name}"
-    
-    mkdir -p "$backup_path"
-    
-    # Backup key config files
-    local cp_exit=0
-    cp "${INSTALL_DIR}/.env" "$backup_path/" 2>&1 || cp_exit=$?
-    cp "${INSTALL_DIR}/.version" "$backup_path/" 2>&1 || cp_exit=$?
-    cp "${INSTALL_DIR}/docker-compose.yml" "$backup_path/" 2>&1 || cp_exit=$?
-    cp -r "${INSTALL_DIR}/config" "$backup_path/" 2>&1 || cp_exit=$?
+    backup_suffix=0
 
-    # Backup user data references
-    cp -r "${DATA_DIR}" "$backup_path/data/" 2>&1 || cp_exit=$?
-    
+    mkdir -p "$BACKUP_DIR"
+    while ! mkdir_error=$(mkdir "$backup_path" 2>&1); do
+        if [[ ! -e "$backup_path" ]]; then
+            log_error "Could not create backup directory $backup_path: $mkdir_error"
+            return 1
+        fi
+        backup_suffix=$((backup_suffix + 1))
+        backup_path="${BACKUP_DIR}/${backup_name}-${backup_suffix}"
+    done
+
+    # Backup key config files. Absent ones are legitimate on a partial install;
+    # a copy that fails for any other reason must not be swallowed.
+    local item
+    for item in .env .version docker-compose.yml config; do
+        if [[ -e "${INSTALL_DIR}/${item}" ]]; then
+            cp -r "${INSTALL_DIR}/${item}" "$backup_path/"
+        else
+            log_warn "Not present, skipping: ${INSTALL_DIR}/${item}" >&2
+        fi
+    done
+
+    # Backup user data. BACKUP_DIR lives *inside* DATA_DIR, so copying DATA_DIR
+    # wholesale asks cp to copy a directory into itself — it refuses and the
+    # backup silently ends up with no data at all. Copy the top-level entries
+    # and skip the backups tree instead.
+    mkdir -p "$backup_path/data"
+    local entry
+    for entry in "${DATA_DIR}"/* "${DATA_DIR}"/.[!.]*; do
+        [[ -e "$entry" ]] || continue
+        [[ "$entry" -ef "$BACKUP_DIR" ]] && continue
+        cp -r "$entry" "$backup_path/data/"
+    done
+
     log_success "Configuration backed up to: $backup_path"
     echo "$backup_path"
 }
@@ -174,11 +196,15 @@ cmd_check() {
     log_info "Current version: $current_version"
     log_info "Last migrated: $last_migrated"
     
-    compare_versions "$current_version" "$last_migrated"
-    local result
-    result=$?
+    # compare_versions returns a non-zero *ordering* status, so capture it with
+    # `|| result=$?`. A bare call would trip `set -e` and abort before $? is
+    # read. result 1 => current_version > last_migrated => newer migrations are
+    # pending (this was previously checked as 2, i.e. a downgrade, so an ordinary
+    # upgrade silently reported "no migration needed").
+    local result=0
+    compare_versions "$current_version" "$last_migrated" || result=$?
 
-    if [[ $result -eq 2 ]]; then
+    if [[ $result -eq 1 ]]; then
         log_warn "Migration needed: $last_migrated → $current_version"
         
         # List pending migrations
@@ -189,8 +215,11 @@ cmd_check() {
                 local migration_version
                 migration_version=$(basename "$migration" | sed 's/migrate-v//;s/.sh//')
                 
-                compare_versions "$migration_version" "$last_migrated"
-                if [[ $? -eq 1 ]]; then
+                local mig_cmp=0
+                compare_versions "$migration_version" "$last_migrated" || mig_cmp=$?
+                local target_cmp=0
+                compare_versions "$migration_version" "$current_version" || target_cmp=$?
+                if [[ $mig_cmp -eq 1 && $target_cmp -ne 1 ]]; then
                     echo "  - $migration_version: $(head -5 "$migration" | grep '^# Description:' | sed 's/# Description://')"
                 fi
             fi
@@ -216,8 +245,12 @@ cmd_migrate() {
     # Create backup first
     cmd_backup >/dev/null
     
-    compare_versions "$current_version" "$last_migrated"
-    if [[ $? -ne 2 ]]; then
+    local cmp=0
+    compare_versions "$current_version" "$last_migrated" || cmp=$?
+    # Only current_version > last_migrated (cmp == 1) has pending migrations;
+    # equal (0) or a downgrade (2) means there is nothing to apply. The former
+    # `-ne 2` guard skipped every ordinary upgrade after taking a backup.
+    if [[ $cmp -ne 1 ]]; then
         log_success "Already up to date ($current_version)"
         return 0
     fi
@@ -240,8 +273,13 @@ cmd_migrate() {
             migration_version=$(basename "$migration" | sed 's/migrate-v//;s/.sh//')
             
             # Check if this migration is needed
-            compare_versions "$migration_version" "$last_migrated"
-            if [[ $? -eq 1 ]]; then
+            local mig_cmp=0
+            compare_versions "$migration_version" "$last_migrated" || mig_cmp=$?
+            # The script bundle may be newer than the selected installation.
+            # Do not apply future configuration and then stamp an older target.
+            local target_cmp=0
+            compare_versions "$migration_version" "$current_version" || target_cmp=$?
+            if [[ $mig_cmp -eq 1 && $target_cmp -ne 1 ]]; then
                 log_info "Running migration: $migration_version"
                 
                 if bash "$migration"; then
@@ -249,7 +287,7 @@ cmd_migrate() {
                     set_last_migrated_version "$migration_version"
                 else
                     log_error "Migration $migration_version failed!"
-                    ((failed++)) || true
+                    failed=$((failed + 1))
                     break
                 fi
             fi
@@ -268,7 +306,9 @@ cmd_migrate() {
 
 # Validate .env against schema
 cmd_validate() {
-    local validator="${SCRIPT_DIR}/validate-env.sh"
+    # MIGRATE_VALIDATOR lets the test suite point at a mock validator so it runs
+    # hermetically instead of overwriting the tracked scripts/validate-env.sh.
+    local validator="${MIGRATE_VALIDATOR:-${SCRIPT_DIR}/validate-env.sh}"
     local env_file="${INSTALL_DIR}/.env"
     local schema_file="${INSTALL_DIR}/.env.schema.json"
 

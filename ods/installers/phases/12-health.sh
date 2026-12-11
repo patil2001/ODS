@@ -38,14 +38,15 @@ if $DRY_RUN; then
     log "[DRY RUN]   - llama-server, Open WebUI, Perplexica, ComfyUI"
     log "[DRY RUN]   - Auto-configure Perplexica for ${LLM_MODEL:-default model}"
     [[ "$ENABLE_HERMES" == "true" ]] && log "[DRY RUN]   - Hermes Agent + hermes-proxy"
+    [[ "${ENABLE_PIXEL_RUNTIME:-false}" == "true" ]] && log "[DRY RUN]   - Pixel gateway + private ingress + edge"
     [[ "$ENABLE_OPENCLAW" == "true" ]] && log "[DRY RUN]   - OpenClaw"
     [[ "$ENABLE_VOICE" == "true" ]] && log "[DRY RUN]   - Whisper (STT), Kokoro (TTS), pre-download STT model"
     [[ "$ENABLE_WORKFLOWS" == "true" ]] && log "[DRY RUN]   - n8n"
     [[ "${ENABLE_QDRANT:-${ENABLE_RAG:-false}}" == "true" ]] && log "[DRY RUN]   - Qdrant"
     [[ "${ENABLE_EMBEDDINGS:-${ENABLE_RAG:-false}}" == "true" ]] && log "[DRY RUN]   - Embeddings (TEI)"
     echo ""
-    signal "All systems nominal. (dry run)"
-    ai_ok "Sovereign intelligence is online. (dry run)"
+    signal "Health checks planned. No services were started."
+    ai_ok "Dry-run simulation complete; runtime health was not tested."
     return 0 2>/dev/null || true
 fi
 
@@ -124,6 +125,14 @@ _phase12_external_lemonade() {
     [[ "${external,,}" == "true" ]] || [[ "${mode,,}" == "lemonade" && "${managed,,}" == "false" ]]
 }
 
+_phase12_external_llm() {
+    local url model skip
+    url="${EXTERNAL_LLM_URL:-$(_phase12_env_get EXTERNAL_LLM_URL "")}"
+    model="${EXTERNAL_LLM_MODEL:-$(_phase12_env_get EXTERNAL_LLM_MODEL "")}"
+    skip="${SKIP_MODEL_DOWNLOAD:-$(_phase12_env_get SKIP_MODEL_DOWNLOAD false)}"
+    [[ -n "$url" && -n "$model" && "${skip,,}" == "true" ]]
+}
+
 _phase12_model_looks_non_chat() {
     local model_lc="${1,,}"
     [[ "$model_lc" == *flux* ]] \
@@ -144,20 +153,48 @@ _phase12_verify_external_lemonade_completion() {
     [[ -n "$model" ]] || model="default"
     local auth_header=()
     [[ -n "$litellm_key" ]] && auth_header=(-H "Authorization: Bearer ${litellm_key}")
-    local body response
-    body='{"model":"default","messages":[{"role":"user","content":"Reply with exactly OK. /no_think"}],"max_tokens":16,"temperature":0,"stream":false}'
+    local body response response_file error_file http_status curl_rc curl_error
+    body='{"model":"default","messages":[{"role":"user","content":"Reply with exactly OK."}],"max_tokens":16,"temperature":0,"stream":false,"chat_template_kwargs":{"enable_thinking":false}}'
 
     ai "Verifying external Lemonade completion route through LiteLLM..."
-    response="$(curl -sS --max-time 180 -X POST "http://127.0.0.1:${litellm_port}/v1/chat/completions" \
+    response_file="$(mktemp "${TMPDIR:-/tmp}/ods-lemonade-response.XXXXXX")"
+    error_file="$(mktemp "${TMPDIR:-/tmp}/ods-lemonade-error.XXXXXX")"
+    if http_status="$(curl -sS --max-time 180 \
+        -o "$response_file" \
+        -w '%{http_code}' \
+        -X POST "http://127.0.0.1:${litellm_port}/v1/chat/completions" \
         "${auth_header[@]}" \
         -H "Content-Type: application/json" \
-        -d "$body" 2>&1)" || {
+        -d "$body" 2>"$error_file")"; then
+        curl_rc=0
+    else
+        curl_rc=$?
+    fi
+    response="$(cat "$response_file" 2>/dev/null || true)"
+    curl_error="$(cat "$error_file" 2>/dev/null || true)"
+    rm -f -- "$response_file" "$error_file"
+
+    if (( curl_rc != 0 )); then
         printf "  ${RED}ERR${NC} External Lemonade completion failed\n"
-        ai_warn "LiteLLM could not complete through external Lemonade (model: ${model})."
+        ai_warn "LiteLLM request failed before an HTTP response (curl exit ${curl_rc}, model: ${model})."
         ai_warn "Check that Lemonade is reachable from Docker containers, is bound to 0.0.0.0 on trusted hosts, and that LEMONADE_MODEL matches /api/v1/models."
-        printf '%s\n' "$response" >> "$LOG_FILE"
+        printf 'External Lemonade curl failure (exit %s):\n%s\n' "$curl_rc" "$curl_error" >> "$LOG_FILE"
         return 1
-    }
+    fi
+
+    case "$http_status" in
+        2??) ;;
+        *)
+            printf "  ${RED}ERR${NC} External Lemonade completion route returned HTTP %s\n" "$http_status"
+            ai_warn "LiteLLM rejected the external Lemonade completion (HTTP ${http_status}, model: ${model})."
+            ai_warn "Inspect the bounded response recorded in ${LOG_FILE}; restore the active model route, then rerun the installer."
+            {
+                printf 'External Lemonade completion HTTP %s:\n' "$http_status"
+                printf '%.*s\n' 4096 "$response"
+            } >> "$LOG_FILE"
+            return 1
+            ;;
+    esac
 
     if printf '%s\n' "$response" | grep -Eq '"content"[[:space:]]*:[[:space:]]*"[^"]+'; then
         printf "  ${BGRN}OK${NC} External Lemonade completion route healthy\n"
@@ -165,7 +202,7 @@ _phase12_verify_external_lemonade_completion() {
     fi
 
     printf "  ${RED}ERR${NC} External Lemonade returned no assistant content\n"
-    ai_warn "LiteLLM reached external Lemonade but did not receive non-empty assistant content (model: ${model})."
+    ai_warn "LiteLLM returned HTTP ${http_status} but did not provide non-empty assistant content (model: ${model})."
     if _phase12_model_looks_non_chat "$model"; then
         ai_warn "The selected Lemonade model looks like an image/non-chat model. ODS needs a text/chat model for the LLM route."
     fi
@@ -179,10 +216,99 @@ _phase12_verify_external_lemonade_completion() {
     return 1
 }
 
+_phase12_verify_external_llm_completion() {
+    local host_url container_url provider model dashboard_container response
+    local -a docker_cmd_arr=()
+    host_url="${EXTERNAL_LLM_URL:-$(_phase12_env_get EXTERNAL_LLM_URL "")}"
+    container_url="${EXTERNAL_LLM_CONTAINER_URL:-$(_phase12_env_get EXTERNAL_LLM_CONTAINER_URL "")}"
+    provider="${EXTERNAL_LLM_PROVIDER:-$(_phase12_env_get EXTERNAL_LLM_PROVIDER "")}"
+    model="${EXTERNAL_LLM_MODEL:-$(_phase12_env_get EXTERNAL_LLM_MODEL "")}"
+    dashboard_container="$(sr_container dashboard-api 2>/dev/null || echo ods-dashboard-api)"
+    read -r -a docker_cmd_arr <<< "${DOCKER_CMD:-docker}"
+    [[ ${#docker_cmd_arr[@]} -gt 0 ]] || docker_cmd_arr=(docker)
+
+    if [[ -z "$host_url" || -z "$container_url" || -z "$provider" || -z "$model" ]]; then
+        ai_bad "External LLM configuration is incomplete."
+        ai "Re-run with --external-llm-url, --external-llm-provider, and --external-llm-model, or use --no-external-llm."
+        return 1
+    fi
+
+    ai "Verifying external ${provider} model from the host..."
+    if ! external_llm_resolve_model "$provider" "$host_url" "$model" "$model" >/dev/null 2>&1; then
+        ai_bad "External ${provider} no longer exposes model ${model}."
+        ai "Restore the model/service, or re-run the installer with --no-external-llm."
+        return 1
+    fi
+    if ! external_llm_probe_completion "$host_url" "$model"; then
+        ai_bad "External ${provider} accepted discovery but failed a real completion for ${model}."
+        ai "Check the provider logs and model readiness, then re-run the installer."
+        return 1
+    fi
+
+    ai "Verifying the external model route from the ODS Docker network..."
+    response="$(
+        "${docker_cmd_arr[@]}" exec "$dashboard_container" python -c '
+import json
+import sys
+import urllib.request
+
+base = sys.argv[1].rstrip("/")
+model = sys.argv[2]
+payload = json.dumps({
+    "model": model,
+    "messages": [{"role": "user", "content": "Reply with OK."}],
+    "max_tokens": 1,
+    "temperature": 0,
+    "stream": False,
+}).encode()
+request = urllib.request.Request(
+    base + "/v1/chat/completions",
+    data=payload,
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request, timeout=90) as result:
+    body = json.load(result)
+choices = body.get("choices") if isinstance(body, dict) and not body.get("error") else None
+if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+    raise SystemExit("completion response did not contain a valid choice")
+choice = choices[0]
+message = choice.get("message")
+if not isinstance(message, dict) or message.get("role") != "assistant":
+    raise SystemExit("completion response did not contain an assistant message")
+content = message.get("content")
+reasoning = any(
+    isinstance(message.get(field), str) and message[field].strip()
+    for field in ("reasoning", "reasoning_content")
+)
+if isinstance(content, str) and content.strip():
+    print("assistant token received")
+elif content in (None, "") and reasoning and choice.get("finish_reason") == "length":
+    # This one-token transport probe can end during reasoning. It establishes
+    # inference connectivity, not a completed answer or Pixel task quality.
+    print("reasoning token received; one-token probe exhausted")
+else:
+    raise SystemExit("completion response contained no usable inference token")
+' "$container_url" "$model" 2>&1
+    )" || {
+        ai_bad "External ${provider} probe did not return a usable inference token."
+        ai "Check the saved probe error for provider response or connectivity problems before changing network settings."
+        printf '%s\n' "$response" >> "$LOG_FILE"
+        return 1
+    }
+
+    printf "  ${BGRN}OK${NC} External ${provider} inference probe passed (%s)\n" "$response"
+    ai "A completed user-visible answer still requires a real Pixel turn."
+}
+
 # Core service health checks with adaptive timeouts.
 # Cloud mode does not launch local llama-server; LiteLLM/external APIs are the
 # LLM surface, so do not wait on a container that intentionally is not running.
-if [[ "${ODS_MODE:-local}" == "cloud" ]] || _phase12_external_lemonade; then
+if _phase12_external_llm; then
+    ods_progress 86 "health" "Verifying external LLM route"
+    if ! _phase12_verify_external_llm_completion; then
+        exit 1
+    fi
+elif [[ "${ODS_MODE:-local}" == "cloud" ]] || _phase12_external_lemonade; then
     ods_progress 86 "health" "Waiting for LiteLLM gateway"
     _check_health "LiteLLM" "http://127.0.0.1:${SERVICE_PORTS[litellm]:-4000}${SERVICE_HEALTH[litellm]:-/health/readiness}" 60 10 "$(sr_container litellm)"
     if _phase12_external_lemonade; then
@@ -249,7 +375,7 @@ fi
 # cold path inside the installer (where time isn't surprising) so Hermes
 # lands on an already-hot slot. Bounded by curl --max-time so a stalled
 # llama-server doesn't hang phase 12.
-if [[ "${ODS_MODE:-local}" == "cloud" ]] || _phase12_external_lemonade; then
+if [[ "${ODS_MODE:-local}" == "cloud" ]] || _phase12_external_lemonade || _phase12_external_llm; then
     ai "External LLM mode - skipping local llama-server pre-warm"
 else
     ods_progress 87 "health" "Pre-warming LLM slot"
@@ -304,15 +430,27 @@ fi
 # (especially if it was stuck in "Created" state and started late).
 if $DOCKER_CMD inspect ods-perplexica &>/dev/null; then
     PERPLEXICA_URL="http://127.0.0.1:${SERVICE_PORTS[perplexica]:-3004}"
+    _perplexica_switchboard_mode="$(printf '%s' "${ODS_MODEL_SWITCHBOARD:-enabled}" | tr '[:upper:]' '[:lower:]')"
     PERPLEXICA_MODEL="${LLM_MODEL:-default}"
     if [[ -n "${GGUF_FILE:-}" ]]; then
         PERPLEXICA_MODEL="$GGUF_FILE"
-        _perplexica_backend="$(printf '%s' "${LLM_BACKEND:-${AMD_INFERENCE_RUNTIME:-}}" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$_perplexica_backend" == "lemonade" ]]; then
-            PERPLEXICA_MODEL="extra.$GGUF_FILE"
+        # Lemonade serves the model under a separate id. An AMD local install
+        # runs Lemonade while LLM_BACKEND stays "llama-server", so the runtime
+        # and the backend have to be checked independently — same rule as
+        # scripts/bootstrap-upgrade.sh and the container-side
+        # extensions/services/perplexica/sync-model-config.js.
+        _perplexica_runtime="$(printf '%s' "${AMD_INFERENCE_RUNTIME:-}" | tr '[:upper:]' '[:lower:]')"
+        _perplexica_backend="$(printf '%s' "${LLM_BACKEND:-}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$_perplexica_runtime" == "lemonade" || "$_perplexica_backend" == "lemonade" ]]; then
+            PERPLEXICA_MODEL="${LEMONADE_MODEL:-}"
+            [[ -n "$PERPLEXICA_MODEL" ]] || PERPLEXICA_MODEL="extra.$GGUF_FILE"
         fi
     fi
     PERPLEXICA_LLM_BASE_URL="${LLM_API_URL:-http://llama-server:8080}"
+    if [[ "$_perplexica_switchboard_mode" == "enabled" ]]; then
+        PERPLEXICA_MODEL="ods/current"
+        PERPLEXICA_LLM_BASE_URL="http://litellm:4000/v1"
+    fi
     case "$PERPLEXICA_LLM_BASE_URL" in
         */v1|*/api/v1) ;;
         *) PERPLEXICA_LLM_BASE_URL="${PERPLEXICA_LLM_BASE_URL%/}/v1" ;;
@@ -422,8 +560,27 @@ if [[ "$ENABLE_HERMES" == "true" ]]; then
 fi
 # hermes-proxy is the LAN-facing entry and has an anonymous /health endpoint.
 [[ "$ENABLE_HERMES" == "true" ]] && _check_health "Hermes Proxy" "http://127.0.0.1:${SERVICE_PORTS[hermes-proxy]:-9120}${SERVICE_HEALTH[hermes-proxy]:-/health}" 60 5 "$(sr_container hermes-proxy)"
+if [[ "${ENABLE_PIXEL_RUNTIME:-false}" == "true" ]]; then
+    _pixel_owner="${PIXEL_SERVICE_USER:-$(ods_pixel_install_owner 2>/dev/null || true)}"
+    _pixel_home=""
+    [[ -n "$_pixel_owner" ]] && _pixel_home="$(ods_pixel_owner_home "$_pixel_owner" 2>/dev/null || true)"
+    if [[ -z "$_pixel_home" ]] \
+        || ! systemctl is-active --quiet openclaw-gateway.service pixel-ingress.service \
+        || ! ods_pixel_run_as_owner "$_pixel_owner" "$_pixel_home" curl --fail --silent --show-error --max-time 10 \
+            --unix-socket /run/ods-pixel/pixel-ingress.sock http://localhost/health >/dev/null; then
+        ai_warn "Pixel gateway or private host ingress did not pass its health check."
+        HEALTH_FAILURES=$((HEALTH_FAILURES + 1))
+    else
+        printf "  ${BGRN}OK${NC} %-56s\n" "Pixel private ingress healthy"
+    fi
+    if ! _check_container_health "Pixel Edge" "$(sr_container pixel-edge)" 60; then
+        HEALTH_FAILURES=$((HEALTH_FAILURES + 1))
+    fi
+fi
 [[ "$ENABLE_OPENCLAW" == "true" ]] && _check_health "OpenClaw" "http://127.0.0.1:${SERVICE_PORTS[openclaw]:-7860}${SERVICE_HEALTH[openclaw]:-/}" 150 10 "$(sr_container openclaw)"
-systemctl --user is-active opencode-web &>/dev/null && _check_health "OpenCode Web" "http://127.0.0.1:3003/" 10 5
+if [[ "${ENABLE_OPENCODE:-false}" == "true" ]]; then
+    systemctl --user is-active opencode-web &>/dev/null && _check_health "OpenCode Web" "http://127.0.0.1:3003/" 10 5
+fi
 # Whisper: 150 attempts * adaptive backoff = up to ~20 minutes (model download on first start)
 ods_progress 95 "health" "Checking voice services"
 [[ "$ENABLE_VOICE" == "true" ]] && _check_health "Whisper (STT)" "http://127.0.0.1:${SERVICE_PORTS[whisper]:-9000}${SERVICE_HEALTH[whisper]:-/health}" 150 10 "$(sr_container whisper)"
@@ -438,7 +595,7 @@ if [[ "$ENABLE_VOICE" == "true" ]]; then
     # GPU_BACKEND switch for backward compat with older .env files missing it.
     if [[ -n "${AUDIO_STT_MODEL:-}" ]]; then
         STT_MODEL="$AUDIO_STT_MODEL"
-    elif [[ "$GPU_BACKEND" == "nvidia" ]]; then
+    elif [[ "$GPU_BACKEND" == "nvidia" && "${WHISPER_ACCELERATION:-cuda}" == "cuda" ]]; then
         STT_MODEL="deepdml/faster-whisper-large-v3-turbo-ct2"
     else
         STT_MODEL="Systran/faster-whisper-base"
@@ -446,7 +603,45 @@ if [[ "$ENABLE_VOICE" == "true" ]]; then
     STT_MODEL_ENCODED="${STT_MODEL//\//%2F}"
     WHISPER_PORT_RESOLVED="${SERVICE_PORTS[whisper]:-9000}"
     WHISPER_URL="http://127.0.0.1:${WHISPER_PORT_RESOLVED}"
-    STT_RECOVERY_CMD="curl --max-time 1800 -X POST ${WHISPER_URL}/v1/models/${STT_MODEL_ENCODED}"
+    STT_MODEL_URL="${WHISPER_URL}/v1/models/${STT_MODEL_ENCODED}"
+    STT_TRIGGER_TIMEOUT_SECONDS="${ODS_STT_TRIGGER_TIMEOUT_SECONDS:-30}"
+    STT_CACHE_WAIT_SECONDS="${ODS_STT_CACHE_WAIT_SECONDS:-900}"
+    [[ "$STT_TRIGGER_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || STT_TRIGGER_TIMEOUT_SECONDS=30
+    [[ "$STT_CACHE_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]] || STT_CACHE_WAIT_SECONDS=900
+    STT_RECOVERY_CMD="curl --max-time ${STT_TRIGGER_TIMEOUT_SECONDS} -X POST ${STT_MODEL_URL}"
+
+    _stt_model_cached() {
+        local _url="$1"
+        curl -sf --max-time 10 "$_url" &>/dev/null
+    }
+
+    _trigger_stt_model_download() {
+        local _url="$1"
+        local _rc=0
+
+        # Speaches can keep downloading after the request is accepted. Keep the
+        # client bounded, then use the cache endpoint as the strict source of truth.
+        curl -sS --fail --max-time "${STT_TRIGGER_TIMEOUT_SECONDS}" -X POST "$_url" \
+            >> "$LOG_FILE" 2>&1 || _rc=$?
+        if [[ "$_rc" -eq 0 || "$_rc" -eq 28 ]]; then
+            return 0
+        fi
+        ai_warn "STT model download trigger returned curl exit ${_rc}; verifying cache before failing."
+        return 1
+    }
+
+    _wait_stt_model_cached() {
+        local _url="$1"
+        local _deadline=$((SECONDS + STT_CACHE_WAIT_SECONDS))
+
+        while (( SECONDS < _deadline )); do
+            if _stt_model_cached "$_url"; then
+                return 0
+            fi
+            sleep 5
+        done
+        _stt_model_cached "$_url"
+    }
 
     # Step 1: wait briefly for the models API to be ready. Whisper's /health
     # endpoint can pass before the models endpoint responds, so we probe
@@ -464,22 +659,16 @@ if [[ "$ENABLE_VOICE" == "true" ]]; then
         printf "\r  ${AMB}⚠${NC} %-60s\n" "STT models API not ready — download manually:"
         printf "      %s\n" "$STT_RECOVERY_CMD"
     # Step 2: skip download if already cached.
-    elif curl -sf --max-time 10 "${WHISPER_URL}/v1/models/${STT_MODEL_ENCODED}" &>/dev/null; then
+    elif _stt_model_cached "$STT_MODEL_URL"; then
         printf "\r  ${BGRN}✓${NC} %-60s\n" "STT model already cached (${STT_MODEL})"
     else
         # Step 3: POST to trigger download. Log stdout/stderr to install log.
-        # max-time 600s (10 min): bounded retry budget so a stuck
-        # huggingface_hub.snapshot_download (well-known on slow links and
-        # under bufferbloat) can't consume the entire install timeout. The
-        # next step verifies cache state via GET and prints the recovery
-        # command if the timeout was hit before completion.
         ai "Downloading STT model (${STT_MODEL})..."
-        curl -s --max-time 600 -X POST "${WHISPER_URL}/v1/models/${STT_MODEL_ENCODED}" \
-            >> "$LOG_FILE" 2>&1 || true
+        _trigger_stt_model_download "$STT_MODEL_URL" || true
 
         # Step 4: verify the model is actually cached. POST can return 200
         # even if the download partially fails, so this GET is the real test.
-        if curl -sf --max-time 10 "${WHISPER_URL}/v1/models/${STT_MODEL_ENCODED}" &>/dev/null; then
+        if _wait_stt_model_cached "$STT_MODEL_URL"; then
             printf "\r  ${BGRN}✓${NC} %-60s\n" "STT model cached (${STT_MODEL})"
         else
             printf "\r  ${AMB}⚠${NC} %-60s\n" "STT model download failed — run manually:"

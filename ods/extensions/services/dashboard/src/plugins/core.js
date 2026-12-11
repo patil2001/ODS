@@ -6,8 +6,11 @@ import {
   Activity,
   Box,
   Network,
+  Cloud,
   UserPlus,
   CreditCard,
+  Code,
+  Bot,
 } from 'lucide-react'
 
 const Dashboard = lazy(() => import('../pages/Dashboard'))
@@ -15,14 +18,19 @@ const SettingsPage = lazy(() => import('../pages/Settings'))
 const Extensions = lazy(() => import('../pages/Extensions'))
 const GPUMonitor = lazy(() => import('../pages/GPUMonitor'))
 const Models = lazy(() => import('../pages/Models'))
+const RemoteProvider = lazy(() => import('../pages/RemoteProvider'))
 const ServiceMap = lazy(() => import('../pages/ServiceMap'))
 const Invites = lazy(() => import('../pages/Invites'))
 const Usage = lazy(() => import('../pages/Usage'))
+const Pixel = lazy(() => import('../pages/Pixel'))
+const PixelSettings = lazy(() => import('../pages/PixelSettings'))
 
 export const coreRoutes = [
+  { id: 'home', path: '/', label: 'Home', icon: Bot, component: Pixel, getProps: ({ status }) => ({ systemStatus: status }), sidebar: false },
+  { id: 'pixel-settings', path: '/pixel/settings', label: 'Pixel settings', icon: Settings, component: PixelSettings, getProps: () => ({}), sidebar: false },
   {
     id: 'dashboard',
-    path: '/',
+    path: '/dashboard',
     label: 'Dashboard',
     icon: LayoutDashboard,
     component: Dashboard,
@@ -58,7 +66,7 @@ export const coreRoutes = [
     icon: Network,
     component: ServiceMap,
     getProps: () => ({}),
-    sidebar: true,
+    sidebar: false,
     order: 2.1,
   },
   {
@@ -70,6 +78,16 @@ export const coreRoutes = [
     getProps: () => ({}),
     sidebar: true,
     order: 3,
+  },
+  {
+    id: 'remote-provider',
+    path: '/remote-provider',
+    label: 'Remote GPU',
+    icon: Cloud,
+    component: RemoteProvider,
+    getProps: () => ({}),
+    sidebar: false,
+    order: 3.2,
   },
   // Usage + Setup / Owner are reachable from Settings rather than the top-level
   // sidebar. Setup / Owner is a factory/distributor/service-provider flow, not
@@ -86,9 +104,19 @@ export const coreRoutes = [
     order: 3.5,
   },
   {
+    id: 'pixel',
+    path: '/pixel',
+    label: 'Portal',
+    icon: Bot,
+    component: Pixel,
+    getProps: ({ status }) => ({ systemStatus: status }),
+    sidebar: false,
+    order: 0.5,
+  },
+  {
     id: 'invites',
     path: '/invites',
-    label: 'Setup / Owner',
+    label: 'Owner access',
     icon: UserPlus,
     component: Invites,
     getProps: () => ({}),
@@ -107,4 +135,17 @@ export const coreRoutes = [
   },
 ]
 
-export const coreExternalLinks = []
+// OpenCode is an ODS application on every platform, even though its process is
+// host-managed rather than part of the Docker stack. Keep the launcher present
+// while health data is loading or the host service needs attention.
+export const coreExternalLinks = [
+  {
+    id: 'opencode',
+    label: 'OpenCode',
+    icon: Code,
+    port: 3003,
+    ui_path: '/',
+    healthNeedles: ['opencode', 'OpenCode (IDE)'],
+    alwaysVisible: true,
+  },
+]

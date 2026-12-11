@@ -1,0 +1,284 @@
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { render } from '../test/test-utils'
+import Settings from './Settings' // eslint-disable-line no-unused-vars
+
+const response = (body, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+})
+
+const summary = {
+  version: '2.6.0',
+  install_date: '2026-07-20T14:58:20Z',
+  tier: 'entry',
+  uptime: 3600,
+  services: [
+    { id: 'dashboard', name: 'Dashboard', status: 'healthy', port: 3001 },
+  ],
+}
+
+const storage = {
+  models: { formatted: '8.0 GB', gb: 8, percent: 1.6 },
+  vector_db: { formatted: '2.0 GB', gb: 2, percent: 0.4 },
+  total_data: { formatted: '12.0 GB', gb: 12, percent: 2.4 },
+  disk: { used_gb: 62.5, total_gb: 500, percent: 12.5 },
+}
+
+const editor = {
+  path: '.env',
+  fields: {
+    ODS_VERSION: {
+      key: 'ODS_VERSION',
+      label: 'ODS Version',
+      description: 'ODS version for update compatibility checks.',
+      type: 'string',
+      secret: false,
+      required: false,
+      readOnly: true,
+      default: null,
+    },
+    HOST_LAN_IP: {
+      key: 'HOST_LAN_IP',
+      label: 'LAN Host IP',
+      description: 'Host address exposed to services.',
+      type: 'string',
+      secret: false,
+      required: false,
+      readOnly: false,
+      default: null,
+    },
+  },
+  sections: [{ id: 'configuration', title: 'Configuration', keys: ['ODS_VERSION', 'HOST_LAN_IP'] }],
+  values: { ODS_VERSION: '2.6.0', HOST_LAN_IP: '192.168.1.10' },
+  issues: [],
+  applyPlan: null,
+  agentAvailable: true,
+}
+
+const payloadByUrl = (url) => {
+  if (url === '/api/pixel/providers') return { configuration: {
+    schemaVersion: 1, revision: 0, enabled: false, providers: [],
+    roles: { leader: null, backups: [], advisor: null, handoff: null },
+    policy: { allowCloud: false, maxAttempts: 3, deadlineSeconds: 120 },
+  }, runtime: { status: 'not-applied' } }
+  if (url === '/api/settings/summary') return summary
+  if (url === '/api/storage') return storage
+  if (url === '/api/settings/env') return editor
+  if (String(url).startsWith('/api/usage/report?')) {
+    return {
+      summary: { total_tokens: 16400, requests: 42 },
+      models: [{ model: 'qwen' }, { model: 'phi' }],
+      source: { status: 'ok' },
+    }
+  }
+  if (url === '/api/setup/status') return { first_run: false, persona: null }
+  if (url === '/api/version') {
+    return { current: '2.6.0', latest: '2.6.0', update_available: false, checked_at: '2026-07-23T12:00:00Z' }
+  }
+  throw new Error(`Unexpected request: ${url}`)
+}
+
+const renderSettings = (override = null) => {
+  const fetchMock = vi.fn(async (url) => {
+    if (override) {
+      const overridden = override(url)
+      if (overridden) return overridden
+    }
+    return response(payloadByUrl(url))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return { ...render(<Settings />), fetchMock }
+}
+
+describe('Settings', () => {
+  it('does not invent uptime or a live state when uptime is missing', async () => {
+    renderSettings(url => url === '/api/settings/summary' ? response({...summary,uptime:undefined}) : null)
+    const label = await screen.findByText('Uptime')
+    const row = label.closest('.settings-meta-row')
+    expect(within(row).getByText('Unknown')).toBeVisible()
+    expect(within(row).queryByText('Live')).toBeNull()
+  })
+  it('preserves unsaved provider edits during a system refresh', async () => {
+    const { fetchMock } = renderSettings()
+    await screen.findByText('No providers configured.', {}, { timeout: 3000 })
+    fireEvent.change(screen.getByLabelText('New provider ID'), { target: { value: 'unsaved' } })
+    fireEvent.change(screen.getByLabelText('New provider label'), { target: { value: 'Unsaved provider' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider', exact: true }))
+    fireEvent.change(screen.getByLabelText('Model', { exact: true }), { target: { value: 'keep-this-model' } })
+    const header = screen.getByRole('heading', { name: 'Settings', exact: true }).closest('header')
+    fireEvent.click(within(header).getByRole('button', { name: 'Refresh', exact: true }))
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === '/api/settings/summary')).toHaveLength(2))
+    expect(screen.getByLabelText('Model', { exact: true })).toHaveValue('keep-this-model')
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/pixel/providers')).toHaveLength(1)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    globalThis.localStorage.removeItem('ods-theme')
+  })
+
+  test('renders storage capacity and an ODS data breakdown from the API contract', async () => {
+    renderSettings()
+
+    expect(await screen.findByRole('heading', { name: 'Storage' })).toBeInTheDocument()
+    expect(screen.getByText('12.0 GB')).toBeInTheDocument()
+    expect(screen.getByText('62.5 GB of 500.0 GB')).toBeInTheDocument()
+    expect(screen.getByText('./data')).toBeInTheDocument()
+    expect(screen.getByText('Models')).toBeInTheDocument()
+    expect(screen.getByText('Vector DB')).toBeInTheDocument()
+    expect(screen.getByText('Service data')).toBeInTheDocument()
+    expect(screen.queryByText('Other ODS data')).not.toBeInTheDocument()
+    expect(screen.getByText('Includes bind-mounted ODS service data. Docker image layers are managed separately by Docker.')).toBeInTheDocument()
+    expect(screen.getByLabelText('Host disk 12.5% used')).toBeInTheDocument()
+    const accountCard = screen.getByRole('link', { name: /Account Usage/ })
+    expect(within(accountCard).getByText('16.4k')).toBeInTheDocument()
+    expect(within(accountCard).getByText('42')).toBeInTheDocument()
+    expect(within(accountCard).getByText('2')).toBeInTheDocument()
+  })
+
+  test('clamps malformed storage values without rendering invalid widths', async () => {
+    const { container } = renderSettings((url) => (
+      url === '/api/storage'
+        ? response({
+            models: { gb: -3 },
+            vector_db: { gb: 'invalid' },
+            total_data: { gb: 4 },
+            disk: { used_gb: -8, total_gb: 0, percent: 250 },
+          })
+        : null
+    ))
+
+    expect(await screen.findByText('Disk capacity unavailable')).toBeInTheDocument()
+    expect(screen.getByLabelText('Host disk 100% used').firstElementChild).toHaveStyle({ width: '100%' })
+    expect(container.innerHTML).not.toContain('NaN')
+    expect(container.innerHTML).not.toContain('Infinity')
+  })
+
+  test('counts unique model identities instead of per-service report rows', async () => {
+    renderSettings((url) => (
+      String(url).startsWith('/api/usage/report?')
+        ? response({
+            summary: { total_tokens: 100, requests: 3 },
+            models: [
+              { model: 'qwen', service: 'litellm' },
+              { model: 'qwen', service: 'model-router' },
+              { model: 'phi', service: 'hermes' },
+            ],
+            source: { status: 'ok' },
+          })
+        : null
+    ))
+
+    const accountCard = await screen.findByRole('link', { name: /Account Usage/ })
+    const modelMetric = within(accountCard).getByText('Models Used').parentElement
+    expect(within(modelMetric).getByText('2')).toBeInTheDocument()
+  })
+
+  test('keeps successfully loaded settings visible when storage is unavailable', async () => {
+    renderSettings((url) => (
+      url === '/api/storage'
+        ? response({ detail: 'storage probe failed' }, 503)
+        : null
+    ))
+
+    expect(await screen.findByRole('heading', { name: 'System Identity' })).toBeInTheDocument()
+    expect(screen.getByText('Some settings details are temporarily unavailable. Showing the data that loaded successfully.')).toBeInTheDocument()
+    expect(screen.getByText('Disk capacity unavailable')).toBeInTheDocument()
+    expect(screen.getByText('No data yet')).toBeInTheDocument()
+    expect(screen.getAllByText('Empty')).toHaveLength(3)
+  })
+
+  test('migrates a retired theme to the shared Pixel appearance', async () => {
+    localStorage.setItem('ods-theme', 'light')
+    const { container } = renderSettings()
+    await screen.findByRole('heading', { name: 'System Identity' })
+
+    expect(screen.queryByRole('button', { name: 'Light' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pixel', exact: true })).toHaveAttribute('aria-pressed', 'true')
+
+    await waitFor(() => expect(document.documentElement).toHaveAttribute('data-theme', 'ods'))
+    expect(localStorage.getItem('ods-theme')).toBe('ods')
+    const cards = [...container.querySelectorAll('.settings-section')]
+    expect(cards.length).toBeGreaterThan(0)
+    expect(container.querySelector('.liquid-metal-frame')).not.toBeInTheDocument()
+    expect(cards.every(card => !card.getAttribute('style')?.includes('rgba(18,18,25'))).toBe(true)
+  })
+
+  test('does not render controls that advertise unimplemented field help or search shortcuts', async () => {
+    renderSettings()
+
+    expect(await screen.findByRole('heading', { name: 'Environment Editor' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'More information about ODS Version' })).not.toBeInTheDocument()
+    expect(screen.queryByText('K', { selector: 'span' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'localhost' })).not.toBeInTheDocument()
+  })
+
+  test('keeps compact route filters functional and allows collapsing the expanded list', async () => {
+    renderSettings(url => url === '/api/settings/summary' ? response({ ...summary, services: Array.from({ length: 6 }, (_, index) => ({ id: `route-${index}`, name: `Test route ${index}`, status: 'healthy', port: 8000 + index })) }) : null)
+    const filters = await screen.findByRole('group', { name: 'Filter routes' })
+    expect(within(filters).getByRole('button', { name: 'all', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: '2 more routes' }))
+    expect(screen.getByText('Test route 5')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer routes' }))
+    expect(screen.queryByText('Test route 5')).not.toBeInTheDocument()
+    fireEvent.click(within(filters).getByRole('button', { name: 'inactive', exact: true }))
+    expect(screen.getByText('No routes match this filter.')).toBeInTheDocument()
+    expect(within(filters).getByRole('button', { name: 'inactive', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  test('preserves unsaved environment changes during a global refresh', async () => {
+    const { fetchMock } = renderSettings()
+    const input = await screen.findByDisplayValue('192.168.1.10')
+    fireEvent.change(input, { target: { value: '192.168.1.25' } })
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0])
+
+    await screen.findByText('System details refreshed. Unsaved environment changes were preserved.')
+    expect(screen.getByDisplayValue('192.168.1.25')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/settings/env')).toHaveLength(2)
+  })
+
+  test('preserves unsaved environment changes during editor refresh and reloads them only on explicit reload', async () => {
+    const { fetchMock } = renderSettings()
+    const input = await screen.findByDisplayValue('192.168.1.10')
+    const environmentEditor = screen.getByRole('heading', { name: 'Environment Editor' }).closest('section')
+    fireEvent.change(input, { target: { value: '192.168.1.25' } })
+
+    fireEvent.click(within(environmentEditor).getByRole('button', { name: 'Refresh' }))
+
+    await screen.findByText('System details refreshed. Unsaved environment changes were preserved.')
+    expect(screen.getByDisplayValue('192.168.1.25')).toBeInTheDocument()
+
+    const refreshedEnvironmentEditor = screen.getByRole('heading', { name: 'Environment Editor' }).closest('section')
+    fireEvent.click(within(refreshedEnvironmentEditor).getByRole('button', { name: 'Reload' }))
+
+    await screen.findByText('Environment editor reloaded from disk.')
+    expect(screen.getByDisplayValue('192.168.1.10')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/settings/env')).toHaveLength(3)
+  })
+})
+
+it.each([true,false])('locks the environment draft until its pending save settles (success=%s)', async success => {
+  const {fetchMock} = renderSettings()
+  const field = await screen.findByLabelText('LAN Host IP')
+  fireEvent.change(field,{target:{value:'192.168.1.25'}})
+  let finish
+  const original = fetchMock.getMockImplementation()
+  fetchMock.mockImplementation((url,options) => options?.method === 'PUT'
+    ? new Promise(resolve => {finish = resolve})
+    : original(url,options))
+  fireEvent.click(screen.getByRole('button',{name:'Save .env'}))
+  expect(field).toBeDisabled()
+  const env = screen.getByRole('heading',{name:'Environment Editor'}).closest('section')
+  expect(within(env).getByRole('button',{name:'Reload'})).toBeDisabled()
+  expect(within(env).getByRole('button',{name:'Refresh',exact:true})).toBeDisabled()
+  await act(async () => finish(response(success
+    ? {...editor,values:{...editor.values,HOST_LAN_IP:'192.168.1.25'}}
+    : {detail:'Write failed'}, success ? 200 : 503)))
+  expect(field).toBeEnabled()
+  expect(field).toHaveValue('192.168.1.25')
+  fireEvent.change(field,{target:{value:'192.168.1.26'}})
+  expect(screen.getByRole('button',{name:'Save .env'})).toBeEnabled()
+  expect(fetchMock.mock.calls.filter(([,options]) => options?.method === 'PUT')).toHaveLength(1)
+})

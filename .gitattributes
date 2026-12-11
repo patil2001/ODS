@@ -11,6 +11,10 @@ docker-entrypoint* text eol=lf
 *.yml text eol=lf
 *.json text eol=lf
 *.env text eol=lf
+*.shellcheckrc text eol=lf
+
+# Source patches are hash-bound build inputs; checkout/archive must preserve LF.
+ods/extensions/services/pixel-agent/runtime-source/*.patch text eol=lf
 
 # PowerShell scripts can use CRLF (native Windows)
 *.ps1 text eol=crlf

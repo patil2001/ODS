@@ -1,13 +1,17 @@
 import {
   Database, Cpu, Workflow, Plug, Image, MessageSquare, Code,
   FileText, Shield, Globe, Music, Video, Search, Puzzle,
-  Box, Loader2, RefreshCw, ChevronDown, ChevronUp, Package, Info, X, Download, Trash2, ExternalLink, Terminal, Copy, Check,
+  Box, Loader2, RefreshCw, RotateCcw, ChevronDown, ChevronUp, Package, Info, X, Download, Trash2, ExternalLink, Terminal, Copy, Check,
 } from 'lucide-react'
 import { useState, useEffect, useRef } from 'react'
 import { DependencyBadges, DependencyConfirmDialog, DisableDependentWarning } from '../components/DependencyBadges'
 import { TemplatePicker } from '../components/TemplatePicker'
 import { getTemplateStatus } from '../lib/templates'
+import { serviceUrl } from '../lib/serviceUrls'
 import { createRecoveryTracker } from '../utils/recoveryTracker'
+import MetalMetricIcon from '../components/MetalMetricIcon'
+import FittedLibraryPage from '../components/FittedLibraryPage'
+import './extensions-refined.css'
 
 // Re-export so existing importers of getTemplateStatus from this module keep working.
 export { getTemplateStatus }
@@ -34,6 +38,9 @@ const ICON_MAP = {
   Database, Cpu, Workflow, Plug, Image, MessageSquare, Code,
   FileText, Shield, Globe, Music, Video, Search, Puzzle, Box,
 }
+const CATEGORY_ICONS = { ai:Cpu, tools:Workflow, search:Search, media:Image, audio:Music, voice:Music, video:Video, security:Shield, development:Code, storage:Database, automation:Workflow, networking:Globe, chat:MessageSquare, integration:Plug, integrations:Plug, monitoring:Cpu, productivity:FileText, infrastructure:Box }
+const SERVICE_ICONS = { searxng:Search, perplexica:Search, comfyui:Image, whisper:Music, tts:Music, embeddings:Database, litellm:Workflow, hermes:MessageSquare, 'hermes-proxy':Shield, 'privacy-shield':Shield, 'open-webui':MessageSquare, n8n:Workflow, opencode:Code, 'model-router':Workflow, 'token-spy':FileText }
+export const extensionIcon = ext => SERVICE_ICONS[ext.id] || ICON_MAP[ext.features?.[0]?.icon] || CATEGORY_ICONS[ext.features?.[0]?.category?.toLowerCase()] || Puzzle
 
 const friendlyError = (detail) => {
   if (!detail || typeof detail !== 'string') return detail
@@ -82,13 +89,14 @@ const STATUS_DESCRIPTIONS = {
   error:         'Installation or startup failed \u2014 click for details',
 }
 
-export default function Extensions() {
+export default function Extensions({ compact = false }) {
   const [catalog, setCatalog] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
+  const [libraryView, setLibraryView] = useState('all')
   const [expanded, setExpanded] = useState(null)
   const [mutating, setMutating] = useState(null)
   const [confirm, setConfirm] = useState(null)
@@ -98,7 +106,6 @@ export default function Extensions() {
   const [progressMap, setProgressMap] = useState({})
   const [depConfirm, setDepConfirm] = useState(null)
   const [templates, setTemplates] = useState([])
-  const [templatesOpen, setTemplatesOpen] = useState(false)
   const [pollingLost, setPollingLost] = useState(false)
   const installProgressRef = useRef(null)
   const activePollers = useRef({})
@@ -229,7 +236,7 @@ export default function Extensions() {
     }
   }
 
-  const handleMutation = async (serviceId, action, { autoEnableDeps = false } = {}) => {
+  const handleMutation = async (serviceId, action, { autoEnableDeps = false, force = false } = {}) => {
     setMutating(serviceId)
     setConfirm(null)
     setDepConfirm(null)
@@ -242,9 +249,12 @@ export default function Extensions() {
       if (action === 'enable' && autoEnableDeps) {
         url += '?auto_enable_deps=true'
       }
+      if (action === 'update' && force) {
+        url += '?force=true'
+      }
       const opts = {
         method: action === 'uninstall' || action === 'purge' ? 'DELETE' : 'POST',
-        signal: AbortSignal.timeout(300000),
+        signal: AbortSignal.timeout(action === 'update' || action === 'rollback' ? 30 * 60 * 1000 : 300000),
       }
       if (action === 'purge') {
         opts.headers = { 'Content-Type': 'application/json' }
@@ -301,6 +311,12 @@ export default function Extensions() {
       disable: `Disable ${ext.name}? The service will be stopped.`,
       uninstall: `Remove ${ext.name}? You can reinstall it from the library.`,
       purge: `Permanently delete all data for ${ext.name}? This cannot be undone.`,
+      update: ext.locally_modified
+        ? `Update ${ext.name} from the ODS library? Local definition changes will be replaced, but retained as a rollback backup.`
+        : ext.update_status === 'untracked'
+        ? `Refresh this legacy ${ext.name} install from the ODS library and begin tracking future updates? The current definition will be retained as a rollback backup.`
+        : `Update ${ext.name} from the ODS library? The current definition will be retained for rollback.`,
+      rollback: `Restore the previous ${ext.name} extension definition? Current service data and configuration will be preserved.`,
     }
     setConfirm({ action, ext, message: messages[action] })
   }
@@ -313,8 +329,13 @@ export default function Extensions() {
     )
   }
 
-  const extensions = catalog?.extensions || []
-  const summary = catalog?.summary || {}
+  const allExtensions = catalog?.extensions || []
+  const extensions = allExtensions.filter(ext => !['incompatible', 'unsupported'].includes(ext.status) && ext.compatible !== false)
+  const unsupportedIds = new Set(allExtensions.filter(ext => !extensions.includes(ext)).map(ext => ext.id))
+  const summary = {
+    not_installed: extensions.filter(ext => ext.status === 'not_installed').length,
+    updates_available: extensions.filter(ext => ext.update_available).length,
+  }
 
   // Derive unique categories from features
   const categories = ['all', ...new Set(
@@ -323,28 +344,35 @@ export default function Extensions() {
       .filter(Boolean)
   )]
 
-  const STATUS_FILTERS = ['all', 'enabled', 'cli_installed', 'stopped', 'unhealthy', 'disabled', 'installing', 'setting_up', 'error', 'not_installed', 'incompatible']
+  const STATUS_FILTERS = ['all', 'enabled', 'cli_installed', 'stopped', 'unhealthy', 'disabled', 'installing', 'setting_up', 'error', 'not_installed']
   const STATUS_LABELS = { all: 'All', enabled: 'Enabled', cli_installed: 'CLI Installed', stopped: 'Stopped', unhealthy: 'Unhealthy', disabled: 'Disabled', installing: 'Installing', setting_up: 'Setting Up', error: 'Error', not_installed: 'Not Installed', incompatible: 'Incompatible' }
 
   // Filter extensions
   const query = search.toLowerCase()
   const filtered = extensions.filter(ext => {
+    if (libraryView === 'installed' && ['not_installed','incompatible'].includes(ext.status)) return false
+    if (libraryView === 'available' && ext.status !== 'not_installed') return false
+    if (libraryView === 'updates' && !ext.update_available) return false
     if (statusFilter !== 'all' && ext.status !== statusFilter) return false
     if (category !== 'all' && !ext.features?.some(f => f.category === category)) return false
     if (query && !ext.name.toLowerCase().includes(query) && !ext.description?.toLowerCase().includes(query)) return false
     return true
   })
+  const collections = templates
+    .filter(template => !(template.services || []).some(id => unsupportedIds.has(id)))
+    .map(template => ({...template, _status: getTemplateStatus(template, extensions)}))
+    .filter(template => template._status !== 'applied')
+  const filteredCollections = collections.filter(template => !query || `${template.name} ${template.description || ''}`.toLowerCase().includes(query))
+  const showingCollections = libraryView === 'collections'
 
   return (
-    <div className="p-8">
-      <div className="mb-8 flex items-start justify-between">
+    <div className="extensions-refined p-8">
+      <div className="extensions-toolbar mb-8 flex items-start justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-theme-text">Extensions</h1>
-          <p className="mt-1 text-theme-text-secondary">
-            Browse and discover add-on services.
-          </p>
+          {!compact && <h1 className="text-2xl font-bold text-theme-text">Extensions</h1>}
+          <h2 className="extensions-library-title">Your library</h2>
         </div>
-        <div className="liquid-metal-frame liquid-metal-frame--soft flex items-center gap-4 text-xs text-theme-text-muted font-mono bg-theme-card border border-theme-border rounded-lg px-3 py-2">
+        <div className="extensions-agent flex items-center gap-4 text-xs text-theme-text-muted">
           {catalog?.agent_available !== undefined && (
             <div className="flex items-center gap-1.5">
               <span className={`w-1.5 h-1.5 rounded-full ${catalog.agent_available ? 'bg-emerald-400' : 'bg-red-500'}`} />
@@ -355,11 +383,11 @@ export default function Extensions() {
           )}
           <button
             onClick={fetchCatalog}
+            aria-label="Refresh extensions"
             disabled={refreshing}
             className="text-theme-text-muted/65 hover:text-theme-text transition-colors disabled:opacity-50 flex items-center gap-1.5 uppercase tracking-[0.16em]"
           >
-            <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
-            Refresh
+            <MetalMetricIcon icon={RefreshCw} size={14} className={refreshing ? 'animate-spin' : ''} />
           </button>
         </div>
       </div>
@@ -371,41 +399,17 @@ export default function Extensions() {
         </div>
       )}
 
-      {/* Summary bar */}
-      <div className="bg-theme-card border border-theme-border rounded-xl p-4 mb-6 liquid-metal-frame liquid-metal-frame--soft">
-        <div className="flex items-center gap-6 text-sm">
-          <SummaryItem label="Total" value={summary.total || extensions.length} color="bg-theme-text-muted" />
-          <SummaryItem label="Installed" value={summary.installed ?? 0} color="bg-green-500" />
-          <SummaryItem label="Stopped" value={summary.stopped ?? 0} color="bg-red-500" />
-          <SummaryItem label="Unhealthy" value={summary.unhealthy ?? 0} color="bg-amber-500" />
-          <SummaryItem label="Available" value={summary.not_installed ?? 0} color="bg-theme-accent" />
-          <SummaryItem label="Installing" value={summary.installing ?? 0} color="bg-blue-500" />
-          <SummaryItem label="Error" value={summary.error ?? 0} color="bg-red-500" />
-          <SummaryItem label="Incompatible" value={summary.incompatible ?? 0} color="bg-orange-500" />
-
-          {/* Status legend */}
-          <div className="relative ml-auto group/legend" data-tooltip>
-            <div className="flex items-center justify-center w-6 h-6 rounded-full border border-theme-border bg-theme-bg/80 text-theme-text-muted cursor-help transition-colors group-hover/legend:text-theme-text group-hover/legend:border-theme-text-muted">
-              <Info size={13} />
-            </div>
-            <div className="pointer-events-none absolute top-[calc(100%+0.5rem)] right-0 z-50 w-96 rounded-lg border border-theme-border bg-theme-card/95 px-4 py-3 opacity-0 shadow-2xl transition-all duration-150 translate-y-1 group-hover/legend:translate-y-0 group-hover/legend:opacity-100">
-              <h4 className="text-[10px] font-semibold text-theme-text-secondary uppercase tracking-[0.18em] mb-2.5">Status Legend</h4>
-              <div className="grid grid-cols-[5.5rem_1fr] gap-y-2 gap-x-3 items-baseline">
-                {Object.entries(STATUS_DESCRIPTIONS).map(([key, desc]) => (
-                  <div key={key} className="contents">
-                    <span className={`text-[9px] px-1.5 py-0.5 rounded-full uppercase tracking-wider text-center ${STATUS_STYLES[key]}`}>
-                      {key.replace(/_/g, ' ')}
-                    </span>
-                    <span className="text-[11px] leading-4 text-theme-text-secondary">{desc}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+      <nav className="extensions-library-tabs" aria-label="Library views">
+        {[['all','All',extensions.length],['installed','Installed',extensions.filter(ext => !['not_installed','incompatible'].includes(ext.status)).length],['available','Available',summary.not_installed ?? 0],['updates','Updates',summary.updates_available ?? 0]].map(([id,label,count]) => <button key={id} aria-label={`${label} ${count}`} aria-pressed={libraryView === id} onClick={() => {setLibraryView(id);setStatusFilter('all')}}>{label}<span>{count}</span></button>)}
+        {collections.length > 0 && <button aria-label={`Starter collections ${collections.length}`} aria-pressed={showingCollections} onClick={() => {setLibraryView('collections');setStatusFilter('all');setCategory('all')}}>Collections<span>{collections.length}</span></button>}
+      </nav>
 
       {/* Status filter row */}
+      {compact ? <div className="portal-extension-filters">
+        <div className="extensions-search"><Search size={15} aria-hidden="true"/><input aria-label="Search extensions" placeholder="Find an extension…" value={search} onChange={event => setSearch(event.target.value)} /></div>
+        {!showingCollections && <><label>Status<select value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>{STATUS_FILTERS.map(value => <option key={value} value={value}>{STATUS_LABELS[value]}</option>)}</select></label>
+        <label>Category<select value={category} onChange={event => setCategory(event.target.value)}>{categories.map(value => <option key={value} value={value}>{value === 'all' ? 'All categories' : value}</option>)}</select></label></>}
+      </div> : <>
       <div className="flex flex-wrap gap-1.5 mb-3">
         {STATUS_FILTERS.map(s => (
           <button
@@ -449,6 +453,7 @@ export default function Extensions() {
       </div>
 
       {/* Agent offline banner */}
+      </>}
       {catalog?.agent_available === false && (
         <div className="mb-4 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-4 py-3 text-[11px] text-amber-300/80 flex items-center gap-2.5">
           <span className="shrink-0 text-amber-400">!</span>
@@ -466,32 +471,18 @@ export default function Extensions() {
         </div>
       )}
 
-      {/* Card grid */}
-      {(() => {
-        const enrichedTemplates = templates
-          .map(t => ({ ...t, _status: getTemplateStatus(t, extensions) }))
-          .filter(t => t._status !== 'applied')
-        if (enrichedTemplates.length === 0) return null
-        return (
-          <div className="mb-4">
-            <button onClick={() => setTemplatesOpen(!templatesOpen)} className="flex items-center gap-2 text-sm text-theme-text-muted hover:text-theme-text transition-colors mb-2">
-              {templatesOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              Quick Start Templates ({enrichedTemplates.length})
-            </button>
-            {templatesOpen && <TemplatePicker templates={enrichedTemplates} onApplied={fetchCatalog} />}
-          </div>
-        )
-      })()}
-
-      {filtered.length === 0 ? (
+      <div className="extensions-results"><span>{showingCollections ? 'Starter collections' : libraryView === 'all' ? 'Explore extensions' : libraryView === 'installed' ? 'In your workspace' : libraryView === 'updates' ? 'Ready to update' : 'Available to install'}</span><span>{showingCollections ? filteredCollections.length : filtered.length} results</span></div>
+      {(showingCollections ? filteredCollections : filtered).length === 0 ? (
         <div className="flex flex-col items-center justify-center py-16 text-theme-text-muted/50">
           <Package size={40} className="mb-4 opacity-30" />
-          <p className="text-sm font-semibold text-theme-text-muted/60">No extensions match</p>
+          <p className="text-sm font-semibold text-theme-text-muted/60">{showingCollections ? 'No collections match' : 'No extensions match'}</p>
           <p className="text-[10px] uppercase tracking-[0.14em] text-theme-text-muted/40 mt-1.5">Try adjusting your search or filters</p>
         </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 liquid-metal-sequence-grid liquid-metal-sequence-grid--services">
-          {filtered.map(ext => (
+      ) : showingCollections ? <FittedLibraryPage key={`collections:${search}`} items={filteredCollections} label="Collection library">{items => <TemplatePicker templates={items} onApplied={fetchCatalog} variant="library"/>}</FittedLibraryPage> : (
+        <FittedLibraryPage key={`${libraryView}:${search}:${statusFilter}:${category}`} items={filtered} label="Extension library">
+        {items => (
+        <div className="extensions-list" aria-label="Extension library">
+          {items.map(ext => (
             <ExtensionCard
               key={ext.id}
               ext={ext}
@@ -505,6 +496,8 @@ export default function Extensions() {
             />
           ))}
         </div>
+        )}
+        </FittedLibraryPage>
       )}
 
       {/* Detail modal */}
@@ -531,7 +524,11 @@ export default function Extensions() {
             <div className="flex justify-end gap-3">
               <button onClick={() => setConfirm(null)} autoFocus className="px-4 py-2 text-[10px] font-mono uppercase tracking-[0.16em] text-theme-text-muted/65 hover:text-theme-text transition-colors">Cancel</button>
               <button
-                onClick={() => handleMutation(confirm.ext.id, confirm.action)}
+                onClick={() => handleMutation(confirm.ext.id, confirm.action, {
+                  force: confirm.action === 'update' && (
+                    confirm.ext.locally_modified || confirm.ext.update_status === 'untracked'
+                  ),
+                })}
                 className={`px-4 py-2 text-[10px] font-semibold uppercase tracking-[0.08em] rounded-lg transition-colors ${
                   confirm.action === 'uninstall' || confirm.action === 'purge' ? 'bg-red-500/15 text-red-400 hover:bg-red-500/25' :
                   'bg-theme-accent/15 text-theme-accent-light hover:bg-theme-accent/25'
@@ -567,16 +564,6 @@ export default function Extensions() {
           </div>
         </div>
       )}
-    </div>
-  )
-}
-
-function SummaryItem({ label, value, color }) {
-  return (
-    <div className="flex items-center gap-2">
-      <span className={`w-1.5 h-1.5 rounded-full ${color}`} />
-      <span className="text-[10px] font-semibold uppercase tracking-[0.13em] text-theme-text-muted/55">{label}</span>
-      <span className="text-theme-text font-medium font-mono">{value}</span>
     </div>
   )
 }
@@ -617,9 +604,30 @@ function StatusBadge({ status, statusStyle, ext, gpuBackend, onConsole }) {
   )
 }
 
+function LlmSwapBadge({ llm }) {
+  if (!llm?.consumes) return null
+
+  const safe = llm.swap_safe === true
+  const Icon = safe ? Check : X
+  const label = safe ? 'Swap-safe' : 'Not swap-safe'
+  const tone = safe
+    ? 'border-green-500/20 bg-green-500/10 text-green-300'
+    : 'border-red-500/20 bg-red-500/10 text-red-300'
+
+  return (
+    <span
+      data-testid="llm-swap-badge"
+      title={llm.swap_safe_reason || label}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${tone}`}
+    >
+      <Icon size={10} />
+      {label}
+    </span>
+  )
+}
+
 function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, onAction, mutating, progressData }) {
-  const iconName = ext.features?.[0]?.icon
-  const Icon = (iconName && ICON_MAP[iconName]) || Package
+  const Icon = extensionIcon(ext)
   const status = ext.status || 'not_installed'
   const statusStyle = STATUS_STYLES[status] || STATUS_STYLES.not_installed
   const isMutating = mutating === ext.id
@@ -637,33 +645,19 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
   const isToggleable = isUserExt && (status === 'enabled' || status === 'cli_installed' || status === 'disabled' || status === 'error' || status === 'stopped' || status === 'unhealthy')
   const showRemove = isUserExt && (status === 'disabled' || isError)
   const showInstall = status === 'not_installed' && ext.installable
+  const showUpdate = isUserExt && ext.installable && (
+    ext.update_available || ext.update_status === 'untracked'
+  )
+  const showRollback = isUserExt && ext.rollback_available
 
   return (
-    <div className={`bg-theme-card border rounded-xl transition-all liquid-metal-frame liquid-metal-sequence-card flex flex-col ${
-      isCore ? 'border-theme-border/60 opacity-70' : 'border-theme-border'
-    }`}>
+    <article className="extension-entry">
       {/* Card body */}
-      <div className="p-4 pb-3 flex-1">
-        <div className="flex items-start justify-between mb-2">
+      <div className="extension-body">
+        <div className="extension-heading flex items-start justify-between mb-2">
           <div className="flex items-center gap-2.5">
-            <div className={`p-1.5 rounded-lg ${
-              (status === 'enabled' || status === 'cli_installed') ? 'bg-green-500/10' :
-              status === 'stopped' ? 'bg-red-500/10' :
-              status === 'unhealthy' ? 'bg-amber-500/10' :
-              status === 'incompatible' ? 'bg-orange-500/10' :
-              (status === 'installing' || status === 'setting_up') ? 'bg-blue-500/10' :
-              status === 'error' ? 'bg-red-500/10' :
-              'bg-theme-bg border border-theme-border/30'
-            }`}>
-              <Icon size={16} className={
-                (status === 'enabled' || status === 'cli_installed') ? 'text-green-400' :
-                status === 'stopped' ? 'text-red-400' :
-                status === 'unhealthy' ? 'text-amber-400' :
-                status === 'incompatible' ? 'text-orange-400' :
-                (status === 'installing' || status === 'setting_up') ? 'text-blue-400' :
-                status === 'error' ? 'text-red-400' :
-                'text-theme-text-muted'
-              } />
+            <div className="extension-symbol">
+              <MetalMetricIcon icon={Icon} size={19}/>
             </div>
             <div>
               <h3 className="text-sm font-semibold text-theme-text leading-tight">{ext.name}</h3>
@@ -672,7 +666,8 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <LlmSwapBadge llm={ext.llm} />
             {isCore ? (
               <span
                 className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/15 uppercase tracking-wider cursor-help"
@@ -686,6 +681,7 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
             {isToggleable && (
               <button
                 disabled={actionDisabled}
+                aria-label={`${status === 'disabled' ? 'Enable' : 'Disable'} ${ext.name}`}
                 title={disabledTitle}
                 onClick={() => onAction(ext, status === 'disabled' ? 'enable' : 'disable')}
                 className={`relative inline-flex h-[18px] w-[32px] shrink-0 rounded-full transition-colors disabled:opacity-50 ${
@@ -746,8 +742,8 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
       })()}
 
       {/* Card footer */}
-      <div className="border-t border-theme-border/40 px-4 py-2.5 flex items-center justify-between bg-theme-bg/30">
-        <div className="flex gap-1.5">
+      <div className="extension-actions flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5">
           {showInstall && (
             <button
               disabled={actionDisabled}
@@ -756,6 +752,26 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
               className="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] rounded-lg bg-theme-accent text-white hover:bg-theme-accent-hover transition-colors disabled:opacity-50 shadow-sm shadow-theme-accent/20"
             >
               {isMutating ? <Loader2 size={12} className="animate-spin" /> : <><Download size={12} /> Install</>}
+            </button>
+          )}
+          {showUpdate && (
+            <button
+              disabled={actionDisabled}
+              title={disabledTitle || (ext.locally_modified ? 'Local definition changes will be backed up' : 'Update from ODS library')}
+              onClick={() => onAction(ext, 'update')}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] rounded-lg bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 transition-colors disabled:opacity-50"
+            >
+              {isMutating ? <Loader2 size={12} className="animate-spin" /> : <><RefreshCw size={12} /> {ext.update_status === 'untracked' ? 'Refresh' : 'Update'}</>}
+            </button>
+          )}
+          {showRollback && (
+            <button
+              disabled={actionDisabled}
+              title={disabledTitle || 'Restore previous extension definition'}
+              onClick={() => onAction(ext, 'rollback')}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] rounded-lg bg-theme-surface-hover/50 text-theme-text-secondary hover:text-theme-text transition-colors disabled:opacity-50"
+            >
+              {isMutating ? <Loader2 size={12} className="animate-spin" /> : <><RotateCcw size={12} /> Rollback</>}
             </button>
           )}
           {isUserExt && isStopped && (
@@ -829,7 +845,7 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
               </span>
             ) : (
               <a
-                href={`http://${window.location.hostname}:${ext.external_port_default || ext.port}`}
+                href={serviceUrl({ ...ext, port: ext.external_port_default || ext.port })}
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={e => e.stopPropagation()}
@@ -859,13 +875,14 @@ function ExtensionCard({ ext, gpuBackend, agentAvailable, onDetails, onConsole, 
           )}
           <button
             onClick={onDetails}
+            aria-label={`Details for ${ext.name}`}
             className="flex items-center gap-1 px-2 py-1.5 text-[10px] text-theme-text-secondary hover:text-theme-text hover:bg-theme-surface-hover/40 rounded-lg transition-colors"
           >
-            <Info size={11} />
+            <MetalMetricIcon icon={Info} size={14} /><span>Details</span>
           </button>
         </div>
       </div>
-    </div>
+    </article>
   )
 }
 
@@ -879,8 +896,7 @@ function DetailModal({ ext, gpuBackend, onClose }) {
 
   if (!ext) return null
 
-  const iconName = ext.features?.[0]?.icon
-  const Icon = (iconName && ICON_MAP[iconName]) || Package
+  const Icon = extensionIcon(ext)
   const envVars = ext.env_vars || []
   const deps = ext.depends_on || []
   const features = ext.features || []
@@ -897,7 +913,7 @@ function DetailModal({ ext, gpuBackend, onClose }) {
         {/* Header */}
         <div className="sticky top-0 bg-theme-card border-b border-theme-border p-4 flex items-center justify-between rounded-t-xl">
           <div className="flex items-center gap-3">
-            <Icon size={22} className="text-theme-text-muted" />
+            <MetalMetricIcon icon={Icon} size={22}/>
             <div>
               <h3 className="text-lg font-semibold text-theme-text">{ext.name}</h3>
               <span
@@ -906,9 +922,12 @@ function DetailModal({ ext, gpuBackend, onClose }) {
               >
                 {(ext.status || 'not_installed').replace('_', ' ')}
               </span>
+              <div className="mt-1">
+                <LlmSwapBadge llm={ext.llm} />
+              </div>
             </div>
           </div>
-          <button onClick={onClose} autoFocus className="text-theme-text-muted hover:text-theme-text-secondary transition-colors p-1">
+          <button onClick={onClose} aria-label="Close extension details" autoFocus className="text-theme-text-muted hover:text-theme-text-secondary transition-colors p-1">
             <X size={18} />
           </button>
         </div>
@@ -923,6 +942,15 @@ function DetailModal({ ext, gpuBackend, onClose }) {
               <span className="text-theme-text-muted text-xs block mb-1">Port</span>
               <span className="text-theme-text font-mono">{ext.external_port_default || ext.port || '—'}</span>
             </div>
+            {ext.source === 'user' && (
+              <div className="bg-theme-card/50 rounded-lg p-3">
+                <span className="text-theme-text-muted text-xs block mb-1">Library</span>
+                <span className="text-theme-text capitalize">{(ext.update_status || 'unavailable').replace('_', ' ')}</span>
+                {ext.locally_modified && (
+                  <span className="text-amber-400 text-[10px] block mt-1">Local definition changed</span>
+                )}
+              </div>
+            )}
             <div className="bg-theme-card/50 rounded-lg p-3">
               <span className="text-theme-text-muted text-xs block mb-1">GPU</span>
               <span className="text-theme-text">{ext.gpu_backends?.join(', ') || 'none'}</span>

@@ -20,7 +20,7 @@ ai "I'm scanning your system for required components..."
 
 # Root check
 if [[ $EUID -eq 0 ]]; then
-    error "Do not run as root. Run as regular user with sudo access."
+    error "Do not run as root. Run as a regular user; ODS uses sudo only for host setup steps when it is available."
 fi
 
 # OS check
@@ -46,17 +46,16 @@ log "curl: $(curl --version 2>/dev/null | sed -n '1p')"
 
 if ! command -v jq &> /dev/null; then
     log "jq not found - attempting auto-install..."
-    # In non-interactive mode, fail fast if sudo requires a password
-    # (otherwise the bare `sudo <pkgmgr>` below hangs on a TTY prompt that never comes).
-    if [[ "${INTERACTIVE:-true}" != "true" ]] && ! sudo -n true 2>/dev/null; then
-        error "Cannot install jq: sudo password required but running in --non-interactive mode. Re-run interactively or configure NOPASSWD sudo for the package manager."
+    if ! ods_sudo_available; then
+        error "jq is required but not installed and privileged package installation is unavailable. Install jq first, then re-run ODS."
     fi
     case "$PKG_MANAGER" in
-        dnf)    sudo dnf install -y jq ;;
-        pacman) sudo pacman -S --noconfirm jq ;;
-        zypper) sudo zypper install -y jq ;;
-        apk)    sudo apk add jq ;;
-        *)      sudo apt-get install -y jq ;;
+        dnf)    ods_sudo dnf install -y jq ;;
+        pacman) ods_sudo pacman -S --noconfirm jq ;;
+        zypper) ods_sudo zypper install -y jq ;;
+        apk)    ods_sudo apk add jq ;;
+        apt)    ods_sudo apt-get update -qq && ods_sudo apt-get install -y jq ;;
+        *)      ods_sudo apt-get install -y jq ;;
     esac
     command -v jq &> /dev/null || error "Failed to install jq automatically. Install it manually and re-run."
 fi
@@ -103,26 +102,92 @@ _ods_truthy() {
     esac
 }
 
-if [[ ! -d "$INSTALL_DIR" ]] && ! _ods_truthy "${ODS_ALLOW_DREAMSERVER_PARALLEL:-}"; then
-    _legacy_dreamserver_dir="${DREAMSERVER_INSTALL_DIR:-$HOME/dream-server}"
-    _legacy_dreamserver_findings=()
-    if [[ -d "$_legacy_dreamserver_dir" ]] && {
-        [[ -f "$_legacy_dreamserver_dir/.env" ]] ||
-        [[ -f "$_legacy_dreamserver_dir/dream-cli" ]] ||
-        [[ -f "$_legacy_dreamserver_dir/docker-compose.yml" ]] ||
-        [[ -d "$_legacy_dreamserver_dir/data" ]]
+_ods_is_install_backup_dir() {
+    local candidate_name="${1%/}"
+    candidate_name="${candidate_name##*/}"
+
+    case "$candidate_name" in
+        *.backup-[0-9]*|backup-[0-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_ods_is_related_install_dir() {
+    local candidate="$1"
+    local compose_file=""
+
+    [[ -d "$candidate" ]] || return 1
+    [[ -f "$candidate/.env" || -d "$candidate/data" ]] || return 1
+
+    if [[ -f "$candidate/docker-compose.base.yml" ]]; then
+        compose_file="$candidate/docker-compose.base.yml"
+    elif [[ -f "$candidate/docker-compose.yml" ]]; then
+        compose_file="$candidate/docker-compose.yml"
+    else
+        return 1
+    fi
+
+    grep -Eq '^[[:space:]]{2}open-webui:[[:space:]]*$' "$compose_file" || return 1
+    grep -Eq '^[[:space:]]{2}dashboard-api:[[:space:]]*$' "$compose_file" || return 1
+    grep -Eq '^[[:space:]]{2}(llama-server|litellm):[[:space:]]*$' "$compose_file"
+}
+
+_ods_related_compose_containers() {
+    command -v docker >/dev/null 2>&1 || return 0
+
+    docker ps -a \
+        --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}' \
+        2>/dev/null |
+        awk -F '|' '
+            $2 != "" {
+                project = $2
+                if (names[project] == "") {
+                    names[project] = $1
+                } else {
+                    names[project] = names[project] " " $1
+                }
+                if ($3 == "open-webui") open_webui[project] = 1
+                if ($3 == "dashboard-api") dashboard_api[project] = 1
+                if ($3 == "llama-server" || $3 == "litellm") inference[project] = 1
+            }
+            END {
+                for (project in names) {
+                    if (open_webui[project] && dashboard_api[project] && inference[project]) {
+                        print names[project]
+                    }
+                }
+            }
+        '
+}
+
+if [[ ! -d "$INSTALL_DIR" ]] && ! _ods_truthy "${ODS_ALLOW_LEGACY_PARALLEL:-}"; then
+    _pre_ods_install_dir="${ODS_LEGACY_INSTALL_DIR:-}"
+    _pre_ods_findings=()
+    if [[ -n "$_pre_ods_install_dir" && -d "$_pre_ods_install_dir" ]] && {
+        [[ -f "$_pre_ods_install_dir/.env" ]] ||
+        [[ -f "$_pre_ods_install_dir/docker-compose.yml" ]] ||
+        [[ -d "$_pre_ods_install_dir/data" ]]
     }; then
-        _legacy_dreamserver_findings+=("install directory: $_legacy_dreamserver_dir")
+        _pre_ods_findings+=("install directory: $_pre_ods_install_dir")
     fi
-    if command -v docker >/dev/null 2>&1; then
-        _legacy_dreamserver_containers=$(docker ps -a --filter "name=^/dream-" --format '{{.Names}}' 2>/dev/null || true)
-        [[ -n "$_legacy_dreamserver_containers" ]] && _legacy_dreamserver_findings+=("containers: $(echo "$_legacy_dreamserver_containers" | tr '\n' ' ')")
+    while IFS= read -r -d '' _pre_ods_candidate; do
+        [[ "${_pre_ods_candidate%/}" == "${INSTALL_DIR%/}" ]] && continue
+        [[ "${_pre_ods_candidate%/}" == "${SCRIPT_DIR%/}" ]] && continue
+        [[ -n "$_pre_ods_install_dir" && "${_pre_ods_candidate%/}" == "${_pre_ods_install_dir%/}" ]] && continue
+        _ods_is_install_backup_dir "$_pre_ods_candidate" && continue
+        if _ods_is_related_install_dir "$_pre_ods_candidate"; then
+            _pre_ods_findings+=("related install directory: $_pre_ods_candidate")
+        fi
+    done < <(find "$HOME" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -print0 2>/dev/null)
+    _pre_ods_containers="$(_ods_related_compose_containers || true)"
+    if [[ -n "$_pre_ods_containers" ]]; then
+        _pre_ods_findings+=("related Compose containers: $(printf '%s\n' "$_pre_ods_containers" | tr '\n' ' ')")
     fi
-    if (( ${#_legacy_dreamserver_findings[@]} > 0 )); then
-        printf '%s\n' "${_legacy_dreamserver_findings[@]}" | sed 's/^/[legacy DreamServer] /' >&2
-        error "Existing DreamServer install detected before first ODS install. Stop, uninstall, or migrate the old DreamServer stack first. To run both intentionally, set ODS_ALLOW_DREAMSERVER_PARALLEL=1 and choose non-conflicting ports/install paths."
+    if (( ${#_pre_ods_findings[@]} > 0 )); then
+        printf '%s\n' "${_pre_ods_findings[@]}" | sed 's/^/[related install] /' >&2
+        error "Existing related install detected before first ODS install. Stop, uninstall, or migrate the older stack first. To run both intentionally, set ODS_ALLOW_LEGACY_PARALLEL=1 and choose non-conflicting ports/install paths."
     fi
-    unset _legacy_dreamserver_dir _legacy_dreamserver_findings _legacy_dreamserver_containers
+    unset _pre_ods_install_dir _pre_ods_findings _pre_ods_candidate _pre_ods_containers
 fi
 
 # Existing installation — update in place (secrets and data are preserved)

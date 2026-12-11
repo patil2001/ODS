@@ -7,6 +7,17 @@ from datetime import date, timedelta
 
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "data", "usage.db"))
 
+# "Last N hours" cutoff for recent-window queries. The timestamp column stores
+# strftime('%Y-%m-%dT%H:%M:%fZ', ...) (T-separated, trailing Z). A bare
+# datetime('now', ...) yields a space-separated 'YYYY-MM-DD HH:MM:SS' value, and
+# because the column is TEXT the comparison is a byte-wise sort: the space
+# separator (0x20) sorts before the stored 'T' (0x54), so every row on the
+# cutoff's calendar date compares greater than the bound regardless of its
+# time-of-day and gets pulled in — over-including up to a full extra day. Build
+# the bound in the stored format so the comparison matches wall-clock order, in
+# line with the Postgres backend's NOW() - INTERVAL arithmetic.
+_RECENT_TS_BOUND = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)"
+
 _local = threading.local()
 
 
@@ -126,7 +137,7 @@ def log_usage(entry: dict):
 def query_usage(agent: str | None = None, hours: int = 24, limit: int = 200) -> list[dict]:
     conn = _get_conn()
     conn.row_factory = sqlite3.Row
-    sql = "SELECT * FROM usage WHERE timestamp > datetime('now', ?)"
+    sql = f"SELECT * FROM usage WHERE timestamp > {_RECENT_TS_BOUND}"
     params: list = [f"-{hours} hours"]
     if agent:
         sql += " AND agent = ?"
@@ -137,11 +148,27 @@ def query_usage(agent: str | None = None, hours: int = 24, limit: int = 200) -> 
     return [dict(r) for r in rows]
 
 
+# Inclusive-day span cap for the report endpoint. Mirrors
+# dashboard-api/routers/usage.py:MAX_REPORT_RANGE_DAYS — both build one dict
+# per day in the requested span, so the bound belongs on each side.
+MAX_REPORT_RANGE_DAYS = 366
+
+
+
 def _parse_report_dates(start: str, end: str) -> tuple[date, date, date]:
     start_day = date.fromisoformat(start)
     end_day = date.fromisoformat(end)
     if end_day < start_day:
         raise ValueError("end must be on or after start")
+    if end_day == date.max:
+        raise ValueError("end date is out of range")
+    # The report materializes one bucket per day in the span, so an unbounded
+    # range turns a single request into millions of them. Cap it before the
+    # arithmetic below, which also overflows on date.max.
+    if (end_day - start_day).days >= MAX_REPORT_RANGE_DAYS:
+        raise ValueError(
+            f"range must be shorter than {MAX_REPORT_RANGE_DAYS} days"
+        )
     return start_day, end_day, end_day + timedelta(days=1)
 
 
@@ -218,8 +245,11 @@ def query_report(start: str, end: str) -> dict:
         WHERE timestamp >= ? AND timestamp < ?
         ORDER BY timestamp ASC
         """,
-        (f"{start_day.isoformat()}T00:00:00Z", f"{end_exclusive.isoformat()}T00:00:00Z"),
-    ).fetchall()
+        # Match the fractional UTC representation written by the column default.
+        # "." sorts before "Z", so a bare 00:00:00Z excludes that day's
+        # first second while admitting the following day's first second.
+        (f"{start_day.isoformat()}T00:00:00.000Z", f"{end_exclusive.isoformat()}T00:00:00.000Z"),
+    )
 
     report = _empty_report(start, end)
     daily = {row["date"]: row for row in report["daily"]}
@@ -231,7 +261,11 @@ def query_report(start: str, end: str) -> dict:
     local_providers = set()
     untracked_providers = set()
 
+    request_count = 0
+    # Aggregate directly from the cursor. A bounded date range can still hold
+    # millions of requests, while the report only retains grouped totals.
     for sqlite_row in rows:
+        request_count += 1
         row = dict(sqlite_row)
         day = (row.get("timestamp") or "")[:10]
         if day not in daily:
@@ -303,7 +337,7 @@ def query_report(start: str, end: str) -> dict:
             target["cost_usd"] += cost
 
     summary = report["summary"]
-    summary["requests"] = len(rows)
+    summary["requests"] = request_count
     for day_row in report["daily"]:
         summary["spend_usd"] += day_row["spend_usd"]
         summary["input_tokens"] += day_row["input_tokens"]
@@ -349,7 +383,7 @@ def query_report(start: str, end: str) -> dict:
 def query_summary(hours: int = 24) -> list[dict]:
     conn = _get_conn()
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT
             agent,
             COUNT(*) as turns,
@@ -365,7 +399,7 @@ def query_summary(hours: int = 24) -> list[dict]:
             AVG(skill_injection_chars) as avg_skill_chars,
             AVG(base_prompt_chars) as avg_base_prompt_chars
         FROM usage
-        WHERE timestamp > datetime('now', ?)
+        WHERE timestamp > {_RECENT_TS_BOUND}
         GROUP BY agent
     """, [f"-{hours} hours"]).fetchall()
     return [dict(r) for r in rows]
@@ -382,13 +416,13 @@ def query_session_status(agent: str, char_limit: int = 200_000) -> dict:
     conn.row_factory = sqlite3.Row
 
     # Get all recent turns for this agent, ordered chronologically
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT conversation_history_chars, cache_read_tokens, cache_write_tokens,
                estimated_cost_usd, timestamp
         FROM usage
-        WHERE agent = ? AND timestamp > datetime('now', '-24 hours')
+        WHERE agent = ? AND timestamp > {_RECENT_TS_BOUND}
         ORDER BY timestamp ASC
-    """, [agent]).fetchall()
+    """, [agent, "-24 hours"]).fetchall()
 
     if not rows:
         return {

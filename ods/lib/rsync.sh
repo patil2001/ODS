@@ -23,14 +23,24 @@ rsync_with_progress() {
     local dest="$2"
     local label="${3:-Copying}"
 
-    [[ -n "${log_info:-}" ]] && log_info "$label..." || echo "[INFO] $label..."
+    # Prefer the caller's styled logger when it exists. log_info is a *function*
+    # in the scripts that source this lib (ods-backup.sh, ods-restore.sh), so it
+    # must be probed with `declare -F`, not `${log_info:-}` (which only ever sees
+    # a variable and is always empty — the styled path was previously dead code).
+    if declare -F log_info >/dev/null 2>&1; then
+        log_info "$label..."
+    else
+        echo "[INFO] $label..."
+    fi
 
     # Use --info=progress2 for compact single-line progress updates
     # Fallback to basic rsync if progress2 not supported
     if rsync --help 2>/dev/null | grep -q "info=progress2"; then
-        rsync -a --delete --info=progress2 "$src" "$dest"
+        rsync -a --info=progress2 "$src" "$dest"
     else
         # Fallback: use --progress for older rsync versions
-        rsync -a --delete --progress "$src" "$dest" 2>/dev/null || rsync -a --delete "$src" "$dest"
+        # A transfer failure is not evidence that --progress is unsupported.
+        # Preserve its diagnostic and status instead of silently copying again.
+        rsync -a --progress "$src" "$dest"
     fi
 }

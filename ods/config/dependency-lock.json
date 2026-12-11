@@ -86,6 +86,36 @@
       "value": "python:3.11-slim"
     },
     {
+      "id": "model-router.python",
+      "type": "image",
+      "path": "extensions/services/model-router/Dockerfile",
+      "value": "python:3.11-slim"
+    },
+    {
+      "id": "pixel-inference.python",
+      "type": "image",
+      "path": "extensions/services/pixel-inference/Dockerfile",
+      "value": "python:3.11-slim"
+    },
+    {
+      "id": "pixel-edge.python",
+      "type": "image",
+      "path": "extensions/services/pixel-edge/Dockerfile",
+      "value": "python:3.11-slim"
+    },
+    {
+      "id": "remote-provider-egress.python",
+      "type": "image",
+      "path": "extensions/services/remote-provider-egress/Dockerfile",
+      "value": "python:3.11-slim"
+    },
+    {
+      "id": "remote-provider-ssh-tunnel.python",
+      "type": "image",
+      "path": "extensions/services/remote-provider-ssh-tunnel/Dockerfile",
+      "value": "python:3.11-slim"
+    },
+    {
       "id": "ods-proxy.caddy",
       "type": "image",
       "path": "extensions/services/ods-proxy/compose.yaml",
@@ -101,7 +131,7 @@
       "id": "hermes.agent",
       "type": "image",
       "path": "extensions/services/hermes/compose.yaml",
-      "value": "nousresearch/hermes-agent:v2026.5.16"
+      "value": "nousresearch/hermes-agent:v2026.6.5"
     },
     {
       "id": "hermes-proxy.caddy",
@@ -155,7 +185,7 @@
       "id": "litellm.proxy",
       "type": "image",
       "path": "extensions/services/litellm/compose.yaml",
-      "value": "ghcr.io/berriai/litellm:v1.81.3-stable"
+      "value": "ghcr.io/berriai/litellm:v1.90.7@sha256:917d480b7e4a7e61822e54f70be5c7cf753fb0b7328cbf6467612652ca748075"
     },
     {
       "id": "llama-server.rocm-build",
@@ -261,6 +291,11 @@
   ],
   "allow_local_images": [
     {
+      "path": "extensions/services/pixel-inference/compose.yaml.disabled",
+      "value": "ods-pixel-inference:local",
+      "reason": "Optional inference-only service built locally after explicit owner activation."
+    },
+    {
       "path": "docker-compose.amd.yml",
       "value": "ods-lemonade-server:latest",
       "reason": "Local image built from extensions/services/llama-server/Dockerfile.amd by the AMD installer path."
@@ -274,6 +309,21 @@
       "path": "extensions/services/brave-search/compose.yaml",
       "value": "ods-brave-search:local",
       "reason": "Local extension image built from the adjacent Dockerfile."
+    },
+    {
+      "path": "extensions/services/pixel-edge/compose.yaml.disabled",
+      "value": "ods-pixel-edge:local",
+      "reason": "Qualified Linux installs enable this fragment and build the internal Pixel edge image from its adjacent Dockerfile."
+    },
+    {
+      "path": "docker-compose.base.yml",
+      "value": "ods-remote-provider-egress:local",
+      "reason": "Core internal egress service image is built from extensions/services/remote-provider-egress/Dockerfile."
+    },
+    {
+      "path": "docker-compose.base.yml",
+      "value": "ods-remote-provider-ssh-tunnel:local",
+      "reason": "Core internal SSH tunnel service image is built from extensions/services/remote-provider-ssh-tunnel/Dockerfile."
     }
   ],
   "allow_variable_refs": [
@@ -309,8 +359,8 @@
     },
     {
       "path": "extensions/services/hermes/compose.yaml",
-      "value": "${HERMES_AGENT_IMAGE:-nousresearch/hermes-agent:v2026.5.16}",
-      "default": "nousresearch/hermes-agent:v2026.5.16",
+      "value": "${HERMES_AGENT_IMAGE:-nousresearch/hermes-agent:v2026.6.5}",
+      "default": "nousresearch/hermes-agent:v2026.6.5",
       "reason": "Hermes Agent image can be overridden for upstream registry hotfixes, but the shipped default is locked."
     },
     {

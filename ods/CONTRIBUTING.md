@@ -26,7 +26,7 @@ The short version: the dashboard-api `Dockerfile` copies the Python source into 
 The recommended workflow is to run uvicorn natively on the host with `--reload`:
 
 ```bash
-cd ods/extensions/services/dashboard-api
+cd extensions/services/dashboard-api
 pip install -r requirements.txt
 ODS_INSTALL_DIR=/path/to/ods \
   uvicorn main:app --host 127.0.0.1 --port 3002 --reload
@@ -147,7 +147,7 @@ We're not precious about style, but we have standards:
 
 ## Questions and Bugs
 
-**Got a question?** Open an issue or start a [GitHub Discussion](https://github.com/Light-Heart-Labs/ODS/discussions). Seriously — ask before you build. It's faster for everyone.
+**Got a question?** Open an issue or start a [GitHub Discussion](https://github.com/Osmantic/ODS/discussions). Seriously — ask before you build. It's faster for everyone.
 
 **Found a bug?** Open an issue with your hardware (GPU, RAM, OS), what you expected, what actually happened, and logs (`docker compose logs`). The more context you give us, the faster we fix it.
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import { render } from '../test/test-utils'
 import Extensions from './Extensions' // eslint-disable-line no-unused-vars
 
@@ -36,16 +36,44 @@ const baseSummary = (overrides = {}) => ({
 
 const baseFeature = { category: 'tools', icon: 'Box' }
 
-const installFetchMock = (catalogFixture) => {
+const installFetchMock = (catalogFixture, templates = []) => {
   const fetchMock = vi.fn(async (url) => {
     const u = String(url)
     if (u.includes('/api/extensions/catalog')) return makeJsonResponse(catalogFixture)
-    if (u.includes('/api/templates')) return makeJsonResponse({ templates: [] })
+    if (u.includes('/api/templates')) return makeJsonResponse({ templates })
     throw new Error(`Unmocked fetch: ${u}`)
   })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
+
+it('hides unsupported extensions from results, categories and counts without hiding unhealthy services',async()=>{
+  installFetchMock({agent_available:true,extensions:[
+    {id:'supported',name:'Supported',status:'unhealthy',source:'user',features:[baseFeature]},
+    {id:'unsupported',name:'Unsupported device',status:'incompatible',features:[{category:'hidden-category'}]},
+    {id:'unsupported-flag',name:'Unsupported flag',status:'not_installed',compatible:false,features:[]},
+  ],summary:baseSummary({total:3})})
+  render(<Extensions compact/> )
+  expect(await screen.findByText('Supported')).toBeVisible()
+  expect(screen.queryByText('Unsupported device')).toBeNull()
+  expect(screen.queryByText('Unsupported flag')).toBeNull()
+  expect(screen.queryByRole('option',{name:'hidden-category'})).toBeNull()
+  expect(screen.getByRole('button',{name:'All 1'})).toBeVisible()
+})
+
+it('hides collections that require unsupported services while retaining usable collections', async () => {
+  installFetchMock({agent_available:true,extensions:[
+    {id:'unsupported',name:'GPU unavailable',status:'incompatible',features:[]},
+    {id:'supported',name:'Ready to install',status:'not_installed',features:[]},
+  ]}, [
+    {id:'blocked',name:'Blocked collection',services:['unsupported']},
+    {id:'available',name:'Available collection',services:['supported']},
+  ])
+  render(<Extensions compact/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Starter collections 1'}))
+  expect(screen.getByText('Available collection')).toBeVisible()
+  expect(screen.queryByText('Blocked collection')).toBeNull()
+})
 
 // Find the per-extension toggle <button> by its uniquely-shaped width class.
 // L680 uses Tailwind arbitrary values: `inline-flex h-[18px] w-[32px] ...`
@@ -65,6 +93,42 @@ afterEach(() => {
 })
 
 describe('Extensions page — unhealthy + install derivations', () => {
+  it('shows starter collections as a matching paginated library with an explicit preview', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => String(url).includes('/api/templates')
+      ? makeJsonResponse({templates:Array.from({length:8}, (_,index) => ({id:`collection-${index}`,name:`Collection ${index}`,description:'A useful collection',services:['a','b']}))})
+      : makeJsonResponse({extensions:[],summary:baseSummary({total:0}),agent_available:true})))
+    render(<Extensions compact/>)
+    fireEvent.click(await screen.findByRole('button',{name:'Starter collections 8'}))
+    expect(screen.getByText('Collection 0')).toBeVisible()
+    expect(screen.queryByText('Collection 7')).toBeNull()
+    fireEvent.click(screen.getByRole('button',{name:'Page 2'}))
+    expect(screen.getByText('Collection 7')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Search extensions'),{target:{value:'Collection 0'}})
+    expect(screen.getByText('Collection 0')).toBeVisible()
+    expect(screen.queryByRole('button',{name:'Page 2'})).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+  it('filters the compact library through its views without a full status legend', async () => {
+    installFetchMock({extensions:[{id:'installed',name:'Installed tool',status:'disabled',source:'user',features:[baseFeature]},{id:'new',name:'New tool',status:'not_installed',source:'user',installable:true,features:[baseFeature]}],summary:baseSummary({total:2,not_installed:1}),agent_available:true})
+    render(<Extensions compact />)
+    await screen.findByText('New tool')
+    expect(screen.queryByText('Status Legend')).toBeNull()
+    fireEvent.click(screen.getByRole('button',{name:'Installed 1'}))
+    expect(screen.queryByText('New tool')).toBeNull()
+    expect(screen.getByText('Installed tool')).toBeVisible()
+    fireEvent.click(screen.getByRole('button',{name:'Available 1'}))
+    expect(screen.getByText('New tool')).toBeVisible()
+    expect(screen.queryByText('Installed tool')).toBeNull()
+  })
+  it('keeps search and select filters usable in the compact portal panel', async () => {
+    installFetchMock({extensions:[{id:'demo',name:'Demo extension',status:'not_installed',source:'user',installable:true,features:[baseFeature],description:'Test'}],summary:baseSummary({not_installed:1}),gpu_backend:'apple',agent_available:true})
+    render(<Extensions compact />)
+    await screen.findByText('Demo extension')
+    expect(screen.getByRole('combobox',{name:'Status'})).toBeVisible()
+    expect(screen.getByRole('combobox',{name:'Category'})).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Search extensions'),{target:{value:'missing'}})
+    expect(screen.queryByText('Demo extension')).toBeNull()
+  })
   it('renders amber unhealthy badge for unhealthy user ext', async () => {
     installFetchMock({
       extensions: [
@@ -257,5 +321,125 @@ describe('Extensions page — unhealthy + install derivations', () => {
 
     // L760-769: Check Logs button rendered when isUserExt && isUnhealthy.
     expect(screen.getByRole('button', { name: /Check Logs/i })).toBeInTheDocument()
+  })
+
+  it('renders LLM swap-safety badges from the catalog contract', async () => {
+    installFetchMock({
+      extensions: [
+        {
+          id: 'safe-llm-app',
+          name: 'Safe LLM App',
+          status: 'enabled',
+          source: 'user',
+          installable: false,
+          features: [baseFeature],
+          description: 'desc',
+          llm: {
+            consumes: true,
+            route: 'gateway',
+            pinning: 'none',
+            swap_safe: true,
+            swap_safe_reason: 'Routes through the ODS gateway alias.',
+          },
+        },
+        {
+          id: 'unsafe-llm-app',
+          name: 'Unsafe LLM App',
+          status: 'enabled',
+          source: 'user',
+          installable: false,
+          features: [baseFeature],
+          description: 'desc',
+          llm: {
+            consumes: true,
+            route: 'direct',
+            pinning: 'none',
+            swap_safe: false,
+            swap_safe_reason: 'Direct model route without a declared refresh path.',
+          },
+        },
+      ],
+      summary: baseSummary({ installed: 2, enabled: 2, total: 2 }),
+      gpu_backend: 'apple',
+      agent_available: true,
+    })
+
+    render(<Extensions />)
+    await screen.findByText('Safe LLM App')
+
+    expect(screen.getByText('Swap-safe')).toBeInTheDocument()
+    expect(screen.getByText('Not swap-safe')).toBeInTheDocument()
+  })
+
+  it('confirms a modified library update with the force contract', async () => {
+    const timeoutSpy = vi.spyOn(globalThis.AbortSignal, 'timeout').mockReturnValue(new AbortController().signal)
+    const catalog = {
+      extensions: [{
+        id: 'tracked-ext',
+        name: 'Tracked Extension',
+        status: 'enabled',
+        source: 'user',
+        installable: true,
+        update_available: true,
+        update_status: 'modified',
+        locally_modified: true,
+        rollback_available: false,
+        features: [baseFeature],
+        description: 'desc',
+      }],
+      summary: baseSummary({ installed: 1, enabled: 1, updates_available: 1 }),
+      gpu_backend: 'apple',
+      agent_available: true,
+    }
+    const fetchMock = vi.fn(async (url) => {
+      const target = String(url)
+      if (target.includes('/api/extensions/catalog')) return makeJsonResponse(catalog)
+      if (target.includes('/api/templates')) return makeJsonResponse({ templates: [] })
+      if (target === '/api/extensions/tracked-ext/update?force=true') {
+        return makeJsonResponse({ action: 'updated', message: 'Extension updated.' })
+      }
+      throw new Error(`Unmocked fetch: ${target}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<Extensions />)
+    await screen.findByText('Tracked Extension')
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }))
+    expect(screen.getByText(/Local definition changes will be replaced/)).toBeInTheDocument()
+    const updateButtons = screen.getAllByRole('button', { name: 'Update' })
+    fireEvent.click(updateButtons[updateButtons.length - 1])
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/extensions/tracked-ext/update?force=true',
+        expect.objectContaining({ method: 'POST' }),
+      )
+    })
+    expect(timeoutSpy).toHaveBeenCalledWith(30 * 60 * 1000)
+  })
+
+  it('shows rollback when a previous extension definition is available', async () => {
+    installFetchMock({
+      extensions: [{
+        id: 'rollback-ext',
+        name: 'Rollback Extension',
+        status: 'disabled',
+        source: 'user',
+        installable: true,
+        update_available: false,
+        update_status: 'current',
+        locally_modified: false,
+        rollback_available: true,
+        features: [baseFeature],
+        description: 'desc',
+      }],
+      summary: baseSummary({ installed: 1 }),
+      gpu_backend: 'apple',
+      agent_available: true,
+    })
+
+    render(<Extensions />)
+    await screen.findByText('Rollback Extension')
+    expect(screen.getByRole('button', { name: 'Rollback' })).toBeInTheDocument()
   })
 })
