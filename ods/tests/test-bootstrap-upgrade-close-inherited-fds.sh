@@ -32,7 +32,7 @@ assert_fd_close_spawn() {
     awk '
         /Start the long-lived downloader from a child shell/ { in_block=1; close_seen=0; exec_seen=0 }
         in_block && /close_inherited_fds_for_daemon/ { close_seen=1 }
-        in_block && /exec[[:space:]]+nohup[[:space:]]+bash/ && close_seen { exec_seen=1 }
+        in_block && (/exec[[:space:]]+nohup[[:space:]]+bash/ || /_macos_launch_detached_bootstrap_upgrade/) && close_seen { exec_seen=1 }
         in_block && /^[[:space:]]*\)[[:space:]]*&/ { exit(exec_seen ? 0 : 1) }
         END { if (!exec_seen) exit 1 }
     ' "$target" || fail "$label: bootstrap-upgrade.sh must be spawned from a child shell after closing inherited FDs"
@@ -43,9 +43,9 @@ assert_fd_close_spawn() {
 assert_runtime_lock_release() {
     local fd="$1"
     local lock_file pid_file log_file
-    lock_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.XXXXXX.lock")"
-    pid_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.XXXXXX.pid")"
-    log_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.XXXXXX.log")"
+    lock_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.lock.XXXXXX")"
+    pid_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.pid.XXXXXX")"
+    log_file="$(mktemp "${TMPDIR:-/tmp}/ods-fd-${fd}.log.XXXXXX")"
 
     _test_close_inherited_fds_for_daemon() {
         local fd_path fd_dir fd_name

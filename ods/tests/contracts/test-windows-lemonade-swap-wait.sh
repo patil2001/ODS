@@ -124,12 +124,12 @@ fi
 # ---------------------------------------------------------------------------
 if grep -q 'Get-NetTCPConnection -LocalPort' "$SCRIPT" \
    && grep -q 'lemonade-router is already running' "$SCRIPT" \
-   && grep -q 'lemonade-server exited immediately after restart' "$SCRIPT" \
+   && grep -q 'Refusing to stop unowned process' "$SCRIPT" \
    && grep -q 'lemonadeCacheBin' "$SCRIPT" \
    && grep -q 'ODS_WIN_MODELS_DIR' "$SCRIPT"; then
-    pass "Windows Lemonade restart clears stale listeners, cached llama.cpp children, and singleton-router failures"
+    pass "Windows Lemonade restart clears only owned listeners, cached children, and singleton-router failures"
 else
-    fail "Windows Lemonade restart must stop stale listeners/cache children and detect singleton-router launch failures"
+    fail "Windows Lemonade restart must safely stop owned listeners/cache children and detect singleton-router launch failures"
 fi
 
 # ---------------------------------------------------------------------------
@@ -147,12 +147,50 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 8b. Lemonade 10.7 removed the legacy launch flags and changed local GGUF
+#     request IDs. Bootstrap promotion must use the shared version-aware
+#     contract, resolve the live ID, and persist it for every downstream client.
+# ---------------------------------------------------------------------------
+restart_block="$(awk '
+    /^restart_windows_lemonade_with_full_model\(\)/ { in_block=1 }
+    in_block { print }
+    in_block && /^}/ { exit }
+' "$SCRIPT" | grep -v '^[[:space:]]*#')"
+if grep -q 'Get-ODSLemonadeLaunchContract' <<<"$restart_block" \
+   && grep -q 'New-ODSLemonadeScheduledTaskAction' <<<"$restart_block" \
+   && grep -q 'Set-ODSLemonadeModernRuntimeConfig' <<<"$restart_block" \
+   && grep -q 'Resolve-ODSLemonadeModelId' <<<"$restart_block" \
+   && grep -q 'write_env_value LEMONADE_MODEL' <<<"$restart_block" \
+   && ! grep -q -- '--no-tray' <<<"$restart_block" \
+   && ! grep -q -- '--extra-models-dir' <<<"$restart_block"; then
+    pass "Windows Lemonade swap uses the version-aware launch and exact model-ID contracts"
+else
+    fail "Windows Lemonade swap must use shared 10.7 launch/model-ID contracts without legacy flags"
+fi
+
+# ---------------------------------------------------------------------------
+# 8c. The bootstrap-to-full Lemonade promotion must carry the promoted context
+#     into Lemonade's runtime config and prove the loaded model picked it up.
+#     Otherwise Windows can announce the full model while still serving the old
+#     bootstrap/default context until a later restart.
+# ---------------------------------------------------------------------------
+if grep -q 'target_context="$(read_env_value CTX_SIZE)"' <<<"$restart_block" \
+   && grep -q 'ODS_WIN_CONTEXT_SIZE=$target_context' <<<"$restart_block" \
+   && grep -qF '$null = [int]::TryParse([string]$env:ODS_WIN_CONTEXT_SIZE, [ref]$contextSize)' <<<"$restart_block" \
+   && grep -q 'ContextSize = $contextSize' <<<"$restart_block" \
+   && grep -q 'verify_windows_lemonade_loaded_context "$lemonade_port" "$model_id" "$target_gguf" "$target_context"' <<<"$restart_block"; then
+    pass "Windows Lemonade swap propagates and proves the promoted context"
+else
+    fail "Windows Lemonade swap must propagate and prove the promoted context before commit"
+fi
+
+# ---------------------------------------------------------------------------
 # 9. Post-swap Hermes patching must not depend on Python being callable from
 #    Git Bash, and it must verify the YAML before returning success.
 # ---------------------------------------------------------------------------
 if grep -q 'patch_hermes_yaml_with_sed' "$SCRIPT" \
-   && grep -Fq 'grep -Fq "  default: \"${model}\""' "$SCRIPT" \
-   && grep -Fq 'grep -Fq "  base_url: \"${base_url}\""' "$SCRIPT" \
+   && grep -Fq 'grep -Fq "  default: \"${model_yaml}\""' "$SCRIPT" \
+   && grep -Fq 'grep -Fq "  base_url: \"${base_url_yaml}\""' "$SCRIPT" \
    && grep -q 'ERROR: Could not patch ${tpl} after full-model swap.' "$SCRIPT" \
    && grep -q 'return 1' "$SCRIPT"; then
     pass "post-swap Hermes patch is dependency-free, verifies model/base_url, and is fail-loud"
@@ -170,8 +208,8 @@ if grep -q 'hermes_base_url="$(read_env_value HERMES_LLM_BASE_URL)"' "$SCRIPT" \
    && grep -q 'patch_hermes_yaml_with_sed "$tpl" "$new_model" "$FULL_MAX_CONTEXT" "$hermes_base_url"' "$SCRIPT" \
    && grep -q 'patch_hermes_yaml_with_sed "$live" "$new_model" "$FULL_MAX_CONTEXT" "$hermes_base_url"' "$SCRIPT" \
    && grep -q 'patch_hermes_yaml_with_sed "$_hermes_live" "$_hermes_new_model" "$FULL_MAX_CONTEXT" "$_hermes_base_url"' "$SCRIPT" \
-   && grep -q 'hermes_base_url_sed="$(printf' "$SCRIPT" \
-   && grep -q 'base_url: \\"${hermes_base_url_sed}\\"' "$SCRIPT"; then
+   && grep -q 'patch_hermes_yaml_in_container.*' "$SCRIPT" \
+   && grep -q 'base_url: \\"${base_url_sed}\\"' "$SCRIPT"; then
     pass "post-swap Hermes patch preserves HERMES_LLM_BASE_URL in template and live config"
 else
     fail "post-swap Hermes patch must carry HERMES_LLM_BASE_URL into persisted Hermes config"
